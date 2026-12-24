@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <Title>Beskar.Tokens.AspNetCore</Title>
+      <Description>Zero-reflection ASP.NET Core middleware, hardened HttpOnly session cookie auth with CSRF protection, O(1) bitmask permission endpoint filters with step-up MFA elevation, and JWKS endpoint helpers for Beskar.Tokens and Beskar.Permissions.</Description>
+      <IsPackable>true</IsPackable>
+      <IsAotCompatible>true</IsAotCompatible>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <FrameworkReference Include="Microsoft.AspNetCore.App" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Tokens.Contracts\Beskar.Tokens.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Tokens\Beskar.Tokens.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Permissions.Contracts\Beskar.Permissions.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Permissions\Beskar.Permissions.csproj" PrivateAssets="none" />
+   </ItemGroup>
+
+</Project>

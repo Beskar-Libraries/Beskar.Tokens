@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <OutputType>Exe</OutputType>
+      <IsPackable>false</IsPackable>
+      <IsTestProject>true</IsTestProject>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Permissions.Contracts\Beskar.Permissions.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Permissions\Beskar.Permissions.csproj" />
+      <ProjectReference Include="..\..\Generators\Beskar.Permissions.Generator\Beskar.Permissions.Generator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+      <ProjectReference Include="..\..\Core\Beskar.Tokens.Contracts\Beskar.Tokens.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Tokens\Beskar.Tokens.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Tokens.Secrets\Beskar.Tokens.Secrets.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Tokens.Pipelines\Beskar.Tokens.Pipelines.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Tokens.Audit\Beskar.Tokens.Audit.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Tokens.AspNetCore\Beskar.Tokens.AspNetCore.csproj" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Audit" />
+      <PackageReference Include="Beskar.Audit.Sinks" />
+      <PackageReference Include="Beskar.Mqtt.Client" />
+      <PackageReference Include="Beskar.Mqtt.Server" />
+      <PackageReference Include="Beskar.Networking.Transports.Memory" />
+      <PackageReference Include="Beskar.Pipelines" />
+      <PackageReference Include="Beskar.Secrets" />
+      <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+      <PackageReference Include="TUnit" />
+   </ItemGroup>
+
+</Project>

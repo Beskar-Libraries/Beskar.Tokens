@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <Title>Beskar.Tokens.Pipelines</Title>
+      <Description>Beskar.Pipelines and Beskar.Pipelines.Mqtt adapter bridging MQTT v5.0 cluster-wide token revocation sync, composite API-key/JWT/PASETO authentication, and compiled bitmask permission checks with step-up MFA elevation.</Description>
+      <IsPackable>true</IsPackable>
+      <IsAotCompatible>true</IsAotCompatible>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Tokens.Contracts\Beskar.Tokens.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Tokens\Beskar.Tokens.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Permissions.Contracts\Beskar.Permissions.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Permissions\Beskar.Permissions.csproj" PrivateAssets="none" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Pipelines.Contracts" />
+      <PackageReference Include="Beskar.Pipelines.Mqtt" />
+   </ItemGroup>
+
+</Project>

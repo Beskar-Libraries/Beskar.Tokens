@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <Title>Beskar.Permissions.EntityFrameworkCore</Title>
+      <Description>Entity Framework Core persistence adapter for Beskar.Permissions providing database-backed role definitions, nested teams/project groups, scoped role assignments, per-user/per-group permission overrides, and persisted step-up MFA elevations.</Description>
+      <IsPackable>true</IsPackable>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Permissions.Contracts\Beskar.Permissions.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Permissions\Beskar.Permissions.csproj" PrivateAssets="none" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Microsoft.EntityFrameworkCore" />
+   </ItemGroup>
+
+</Project>

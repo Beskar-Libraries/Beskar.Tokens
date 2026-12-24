@@ -1,0 +1,50 @@
+<Solution>
+   <Folder Name="/Additional Files/">
+      <File Path=".editorconfig" />
+      <File Path=".gitattributes" />
+      <File Path=".gitignore" />
+      <File Path="CODE_OF_CONDUCT.md" />
+      <File Path="CodeStyle.md" />
+      <File Path="CONTRIBUTING.md" />
+      <File Path="Directory.Build.props" />
+      <File Path="Directory.Packages.props" />
+      <File Path="global.json" />
+      <File Path="LICENSE.md" />
+      <File Path="NuGet.Config" />
+      <File Path="README.md" />
+      <File Path="SECURITY.md" />
+   </Folder>
+   <Folder Name="/Core/">
+      <Project Path="Core/Beskar.Tokens.Contracts/Beskar.Tokens.Contracts.csproj" />
+      <Project Path="Core/Beskar.Tokens/Beskar.Tokens.csproj" />
+      <Project Path="Core/Beskar.Permissions.Contracts/Beskar.Permissions.Contracts.csproj" />
+      <Project Path="Core/Beskar.Permissions/Beskar.Permissions.csproj" />
+   </Folder>
+   <Folder Name="/Generators/">
+      <Project Path="Generators/Beskar.Permissions.Generator/Beskar.Permissions.Generator.csproj" />
+   </Folder>
+   <Folder Name="/Adapters/">
+      <Project Path="Adapters/Beskar.Tokens.AspNetCore/Beskar.Tokens.AspNetCore.csproj" />
+      <Project Path="Adapters/Beskar.Tokens.Audit/Beskar.Tokens.Audit.csproj" />
+      <Project Path="Adapters/Beskar.Tokens.Pipelines/Beskar.Tokens.Pipelines.csproj" />
+      <Project Path="Adapters/Beskar.Tokens.Secrets/Beskar.Tokens.Secrets.csproj" />
+      <Project Path="Adapters/Beskar.Permissions.EntityFrameworkCore/Beskar.Permissions.EntityFrameworkCore.csproj" />
+   </Folder>
+   <Folder Name="/Examples/">
+      <Project Path="Examples/Beskar.Tokens.Demo/Beskar.Tokens.Demo.csproj" />
+      <Project Path="Examples/Beskar.Tokens.AspNetCore.Example/Beskar.Tokens.AspNetCore.Example.csproj" />
+      <Project Path="Examples/Beskar.Tokens.Audit.Example/Beskar.Tokens.Audit.Example.csproj" />
+      <Project Path="Examples/Beskar.Tokens.Pipelines.Example/Beskar.Tokens.Pipelines.Example.csproj" />
+      <Project Path="Examples/Beskar.Tokens.Secrets.Example/Beskar.Tokens.Secrets.Example.csproj" />
+      <Project Path="Examples/Beskar.Permissions.ProjectsApp.Example/Beskar.Permissions.ProjectsApp.Example.csproj" />
+   </Folder>
+   <Folder Name="/Benchmarks/">
+      <Project Path="Benchmarks/Beskar.Tokens.Benchmarks/Beskar.Tokens.Benchmarks.csproj" />
+   </Folder>
+   <Folder Name="/Tests/">
+      <Project Path="Tests/Beskar.Tokens.Tests/Beskar.Tokens.Tests.csproj" />
+      <Project Path="Tests/Beskar.Permissions.Tests/Beskar.Permissions.Tests.csproj" />
+      <Project Path="Tests/Beskar.Permissions.Generator.Tests/Beskar.Permissions.Generator.Tests.csproj" />
+      <Project Path="Tests/Beskar.Permissions.EntityFrameworkCore.Tests/Beskar.Permissions.EntityFrameworkCore.Tests.csproj" />
+   </Folder>
+</Solution>

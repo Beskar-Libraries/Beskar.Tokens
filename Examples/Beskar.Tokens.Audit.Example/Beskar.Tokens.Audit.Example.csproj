@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <OutputType>Exe</OutputType>
+      <IsPackable>false</IsPackable>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Permissions.Contracts\Beskar.Permissions.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Permissions\Beskar.Permissions.csproj" />
+      <ProjectReference Include="..\..\Generators\Beskar.Permissions.Generator\Beskar.Permissions.Generator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+      <ProjectReference Include="..\..\Core\Beskar.Tokens.Contracts\Beskar.Tokens.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Tokens\Beskar.Tokens.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Tokens.Audit\Beskar.Tokens.Audit.csproj" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Audit" />
+      <PackageReference Include="Beskar.Audit.Sinks" />
+      <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+   </ItemGroup>
+
+</Project>

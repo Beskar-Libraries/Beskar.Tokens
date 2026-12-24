@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <Title>Beskar.Tokens.Audit</Title>
+      <Description>Beskar.Audit adapter streaming Beskar.Tokens and Beskar.Permissions security events into tamper-evident SHA-256 hash-chained audit logs with secret redaction and priority-lane isolation.</Description>
+      <IsPackable>true</IsPackable>
+      <IsAotCompatible>true</IsAotCompatible>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Tokens.Contracts\Beskar.Tokens.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Permissions.Contracts\Beskar.Permissions.Contracts.csproj" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Audit.Contracts" />
+   </ItemGroup>
+
+</Project>
