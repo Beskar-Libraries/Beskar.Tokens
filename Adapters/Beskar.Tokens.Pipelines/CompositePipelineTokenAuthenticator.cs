@@ -1,0 +1,354 @@
+using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
+using Beskar.Pipelines.Contracts.Interfaces;
+using Beskar.Pipelines.Contracts.Models;
+using Beskar.Tokens.ApiKeys;
+using Beskar.Tokens.Contracts.Enums;
+using Beskar.Tokens.Contracts.Interfaces;
+using Beskar.Tokens.Contracts.Models;
+
+namespace Beskar.Tokens.Pipelines;
+
+/// <summary>
+/// Unified <see cref="ITokenAuthenticator"/> for <c>Beskar.Pipelines</c> authenticating PASETO v3/v4 tokens,
+/// RFC 7519 JWTs, and prefixed API keys (<c>bsk_live_...</c>) through one zero-reflection entry point.
+/// </summary>
+public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
+{
+   /// <summary>Scope prefix used when embedding a compact compiled permission mask onto <see cref="PipelinePrincipal.Scopes"/>.</summary>
+   public const string PermissionMaskScopePrefix = "prm:";
+
+   private readonly IJwtTokenService? _jwtService;
+   private readonly IPasetoTokenService? _pasetoService;
+   private readonly IApiKeyService? _apiKeyService;
+   private readonly TimeProvider _timeProvider;
+   private readonly CompositePipelineTokenOptions _options;
+
+   /// <summary>Initializes a new <see cref="CompositePipelineTokenAuthenticator"/>.</summary>
+   public CompositePipelineTokenAuthenticator(
+      IJwtTokenService? jwtService = null,
+      IPasetoTokenService? pasetoService = null,
+      IApiKeyService? apiKeyService = null,
+      TimeProvider? timeProvider = null,
+      CompositePipelineTokenOptions? options = null)
+   {
+      if (jwtService is null && pasetoService is null && apiKeyService is null)
+      {
+         throw new ArgumentException("At least one token service (JWT, PASETO, or API Key) must be provided.");
+      }
+
+      _jwtService = jwtService;
+      _pasetoService = pasetoService;
+      _apiKeyService = apiKeyService;
+      _timeProvider = timeProvider ?? TimeProvider.System;
+      _options = options ?? new CompositePipelineTokenOptions();
+
+      if (_options.DefaultIssueFormat is not (TokenFormat.Jwt
+         or TokenFormat.PasetoV3Local
+         or TokenFormat.PasetoV3Public
+         or TokenFormat.PasetoV4Local
+         or TokenFormat.PasetoV4Public))
+      {
+         throw new ArgumentOutOfRangeException(
+            nameof(options),
+            $"DefaultIssueFormat '{_options.DefaultIssueFormat.ToFastString()}' is not a supported issuable token format.");
+      }
+   }
+
+   /// <inheritdoc />
+   public string IssueToken(PipelinePrincipal principal)
+   {
+      ArgumentNullException.ThrowIfNull(principal);
+
+      if (!principal.IsAuthenticated || string.IsNullOrWhiteSpace(principal.UserId))
+      {
+         throw new ArgumentException("Cannot issue a token for an anonymous principal.", nameof(principal));
+      }
+
+      var now = _timeProvider.GetUtcNow();
+      var lifetime = principal.ExpiresAtUtc - now;
+
+      if (lifetime <= TimeSpan.Zero)
+      {
+         throw new ArgumentException("Principal ExpiresAtUtc must be in the future.", nameof(principal));
+      }
+
+      ExtractScopesAndMask(principal.Scopes.Span, out var scopes, out var prmMask);
+
+      if (_options.DefaultIssueFormat == TokenFormat.Jwt)
+      {
+         if (_jwtService is null)
+         {
+            throw new InvalidOperationException("JWT issuance is configured but no IJwtTokenService is registered.");
+         }
+
+         var jwtRes = _jwtService.Issue(new JwtIssueRequest
+         {
+            Algorithm = _options.DefaultJwtAlgorithm,
+            Subject = principal.UserId,
+            Issuer = _options.Issuer,
+            Audiences = string.IsNullOrEmpty(_options.Audience) ? [] : [_options.Audience],
+            TokenId = principal.TokenId,
+            TenantId = principal.TenantId,
+            Lifetime = lifetime,
+            Roles = [.. principal.Roles.Span],
+            Scopes = scopes,
+            PermissionMask = prmMask,
+            CustomClaims = string.IsNullOrEmpty(principal.DisplayName)
+               ? []
+               : [new TokenClaim("name", principal.DisplayName)]
+         });
+
+         if (jwtRes.Failed)
+         {
+            throw new InvalidOperationException(jwtRes.Error.Message);
+         }
+
+         return jwtRes.Success;
+      }
+
+      if (_pasetoService is null)
+      {
+         throw new InvalidOperationException("PASETO issuance is configured but no IPasetoTokenService is registered.");
+      }
+
+      var (version, purpose) = _options.DefaultIssueFormat switch
+      {
+         TokenFormat.PasetoV3Local => (PasetoVersion.V3, PasetoPurpose.Local),
+         TokenFormat.PasetoV3Public => (PasetoVersion.V3, PasetoPurpose.Public),
+         TokenFormat.PasetoV4Public => (PasetoVersion.V4, PasetoPurpose.Public),
+         TokenFormat.PasetoV4Local => (PasetoVersion.V4, PasetoPurpose.Local),
+         _ => throw new InvalidOperationException($"Unsupported PASETO issue format '{_options.DefaultIssueFormat.ToFastString()}'.")
+      };
+
+      var pasetoRes = _pasetoService.Issue(new PasetoIssueRequest
+      {
+         Version = version,
+         Purpose = purpose,
+         Subject = principal.UserId,
+         Issuer = _options.Issuer,
+         Audience = _options.Audience,
+         TokenId = principal.TokenId,
+         TenantId = principal.TenantId,
+         Lifetime = lifetime,
+         Roles = [.. principal.Roles.Span],
+         Scopes = scopes,
+         PermissionMask = prmMask,
+         CustomClaims = string.IsNullOrEmpty(principal.DisplayName)
+            ? []
+            : [new TokenClaim("name", principal.DisplayName)]
+      });
+
+      if (pasetoRes.Failed)
+      {
+         throw new InvalidOperationException(pasetoRes.Error.Message);
+      }
+
+      return pasetoRes.Success;
+   }
+
+   /// <inheritdoc />
+   public bool TryAuthenticate(ReadOnlySpan<char> token, [NotNullWhen(true)] out PipelinePrincipal? principal)
+   {
+      principal = null;
+      token = token.Trim();
+
+      if (token.IsEmpty)
+      {
+         return false;
+      }
+
+      if (_pasetoService is not null
+         && (token.StartsWith("v4.", StringComparison.Ordinal) || token.StartsWith("v3.", StringComparison.Ordinal)))
+      {
+         var res = _pasetoService.Validate(token, _options.PasetoValidation);
+
+         if (res.Failed || string.IsNullOrWhiteSpace(res.Success.Subject))
+         {
+            return false;
+         }
+
+         var v = res.Success;
+         var scopes = AppendMaskScopeIfPresent(v.Scopes, v.PermissionMask);
+         var displayName = FindClaimValue(v.CustomClaims, "name") ?? v.Subject;
+         principal = new PipelinePrincipal(
+            v.Subject,
+            displayName,
+            v.TenantId,
+            v.Roles,
+            scopes,
+            v.ExpiresAtUtc ?? DateTimeOffset.MaxValue,
+            v.TokenId);
+         return true;
+      }
+
+      if (_jwtService is not null
+         && !token.StartsWith("v4.", StringComparison.Ordinal)
+         && !token.StartsWith("v3.", StringComparison.Ordinal)
+         && HasTwoDots(token))
+      {
+         var res = _jwtService.Validate(token, _options.JwtValidation);
+
+         if (res.Failed || string.IsNullOrWhiteSpace(res.Success.Subject))
+         {
+            return false;
+         }
+
+         var v = res.Success;
+         var scopes = AppendMaskScopeIfPresent(v.Scopes, v.PermissionMask);
+         var displayName = FindClaimValue(v.CustomClaims, "name") ?? v.Subject;
+         principal = new PipelinePrincipal(
+            v.Subject,
+            displayName,
+            v.TenantId,
+            v.Roles,
+            scopes,
+            v.ExpiresAtUtc ?? DateTimeOffset.MaxValue,
+            v.TokenId);
+         return true;
+      }
+
+      if (_apiKeyService is not null && ApiKeyParser.TryParse(token, out _, out _))
+      {
+         var rented = ArrayPool<char>.Shared.Rent(token.Length);
+
+         try
+         {
+            token.CopyTo(rented);
+            var mem = rented.AsMemory(0, token.Length);
+            var task = _apiKeyService.ValidateAsync(mem, _options.ApiKeyValidation);
+            var res = task.IsCompletedSuccessfully
+               ? task.Result
+               : Task.Run(() => task.AsTask()).GetAwaiter().GetResult();
+
+            if (res.Failed)
+            {
+               return false;
+            }
+
+            var rec = res.Success.Record;
+            var scopes = AppendMaskScopeIfPresent(rec.Scopes, rec.PermissionMask);
+            principal = new PipelinePrincipal(
+               rec.OwnerId,
+               string.IsNullOrEmpty(rec.Name) ? rec.OwnerId : rec.Name,
+               rec.TenantId,
+               [],
+               scopes,
+               rec.ExpiresAtUtc ?? DateTimeOffset.MaxValue,
+               rec.PublicId);
+            return true;
+         }
+         finally
+         {
+            Array.Clear(rented, 0, token.Length);
+            ArrayPool<char>.Shared.Return(rented);
+         }
+      }
+
+      return false;
+   }
+
+   private static bool HasTwoDots(ReadOnlySpan<char> span)
+   {
+      var first = span.IndexOf('.');
+
+      if (first <= 0)
+      {
+         return false;
+      }
+
+      var second = span[(first + 1)..].IndexOf('.');
+      return second > 0 && span[(first + 1 + second + 1)..].IndexOf('.') < 0;
+   }
+
+   private static void ExtractScopesAndMask(ReadOnlySpan<string> allScopes, out string[] cleanScopes, out string? permissionMask)
+   {
+      permissionMask = null;
+
+      if (allScopes.IsEmpty)
+      {
+         cleanScopes = [];
+         return;
+      }
+
+      var list = new List<string>(allScopes.Length);
+
+      for (var i = 0; i < allScopes.Length; i++)
+      {
+         var s = allScopes[i];
+
+         if (s.StartsWith(PermissionMaskScopePrefix, StringComparison.OrdinalIgnoreCase))
+         {
+            if (permissionMask is not null)
+            {
+               throw new ArgumentException("Principal scopes cannot contain multiple embedded permission masks.", nameof(allScopes));
+            }
+
+            permissionMask = s[PermissionMaskScopePrefix.Length..];
+         }
+         else
+         {
+            list.Add(s);
+         }
+      }
+
+      cleanScopes = list.Count == 0 ? [] : list.ToArray();
+   }
+
+   private static string[] AppendMaskScopeIfPresent(string[] scopes, string? permissionMask)
+   {
+      var cleanCount = 0;
+
+      for (var i = 0; i < scopes.Length; i++)
+      {
+         var scope = scopes[i];
+
+         if (!string.IsNullOrEmpty(scope)
+            && !scope.StartsWith(PermissionMaskScopePrefix, StringComparison.OrdinalIgnoreCase))
+         {
+            cleanCount++;
+         }
+      }
+
+      var hasMask = !string.IsNullOrEmpty(permissionMask);
+
+      if (!hasMask && cleanCount == scopes.Length)
+      {
+         return scopes;
+      }
+
+      var result = new string[cleanCount + (hasMask ? 1 : 0)];
+      var pos = 0;
+
+      for (var i = 0; i < scopes.Length; i++)
+      {
+         var scope = scopes[i];
+
+         if (!string.IsNullOrEmpty(scope)
+            && !scope.StartsWith(PermissionMaskScopePrefix, StringComparison.OrdinalIgnoreCase))
+         {
+            result[pos++] = scope;
+         }
+      }
+
+      if (hasMask)
+      {
+         result[pos] = PermissionMaskScopePrefix + permissionMask;
+      }
+
+      return result;
+   }
+
+   private static string? FindClaimValue(TokenClaim[] claims, string name)
+   {
+      for (var i = 0; i < claims.Length; i++)
+      {
+         if (string.Equals(claims[i].Name, name, StringComparison.Ordinal))
+         {
+            return claims[i].Value;
+         }
+      }
+
+      return null;
+   }
+}
