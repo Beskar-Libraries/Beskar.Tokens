@@ -36,5 +36,8 @@ public enum TokenFormat : byte
    Hotp = 9,
 
    /// <summary>Single-use MFA recovery code.</summary>
-   RecoveryCode = 10
+   RecoveryCode = 10,
+
+   /// <summary>PHC-encoded password hash (Argon2id or legacy PBKDF2).</summary>
+   PasswordHash = 11
 }
