@@ -2,8 +2,6 @@
 
 Zero-reflection, `.NET 11` NativeAOT-ready authentication primitives (`Beskar.Tokens`) and compile-time source-generated bitmask RBAC (`Beskar.Permissions`).
 
-*(Full documentation, benchmarks, and quick-start examples will be populated in Batch 7.)*
-
 ---
 
 ## License
