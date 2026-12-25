@@ -1,0 +1,65 @@
+# Entity Framework Core Adapter (`Beskar.Permissions.EntityFrameworkCore`)
+
+`Beskar.Permissions.EntityFrameworkCore` persists dynamic role deviations, teams/nested groups, memberships, role assignments, per-subject and per-group JIT overrides, and step-up MFA elevation windows across any EF Core relational provider (SQLite, PostgreSQL, SQL Server).
+
+## Schema & `DbContext` Integration
+
+Either use `BeskarPermissionsDbContext` directly or embed the model into your application's `DbContext` via `modelBuilder.ApplyBeskarPermissionsModel()`:
+
+```csharp
+public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(options)
+{
+   public DbSet<ProjectEntity> Projects => Set<ProjectEntity>();
+
+   protected override void OnModelCreating(ModelBuilder modelBuilder)
+   {
+      base.OnModelCreating(modelBuilder);
+      modelBuilder.ApplyBeskarPermissionsModel();
+   }
+}
+```
+
+### Persisted Tables (6 Entities)
+
+| Entity | Responsibility |
+| :--- | :--- |
+| `PermissionRoleEntity` | Runtime / tenant-specific role grant and explicit-deny bitmasks overriding compile-time `[PermissionRole]` defaults |
+| `PermissionGroupEntity` | Organization teams, nested parent/child groups, and project-local groups bound to a `PermissionScope` |
+| `PermissionGroupMemberEntity` | Subject memberships in groups with optional `ExpiresAtUtcTicks` |
+| `PermissionRoleAssignmentEntity` | Scoped role bindings for subjects and groups with optional expiration |
+| `PermissionOverrideEntity` | Per-subject and per-group additive grants and explicit denies with optional JIT expiry and audit `Reason` |
+| `MfaElevationEntity` | Server-side step-up MFA elevation windows scoped by tenant, subject, session, and `PermissionScope` |
+
+## Dependency Injection Setup
+
+Register an `IDbContextFactory<TDbContext>` and wire each modular `[PermissionSet]` domain:
+
+```csharp
+builder.Services.AddDbContextFactory<AppDbContext>(o => o.UseSqlite(connectionString));
+
+builder.Services.AddBeskarPermissionSetEntityFrameworkCore<OrgPermissionMask, OrgPermissionCatalog, AppDbContext>(
+   permissionSetName: "Org",
+   auditAllowedChecks: true);
+
+builder.Services.AddBeskarPermissionSetEntityFrameworkCore<ProjectPermissionMask, ProjectPermissionCatalog, AppDbContext>(
+   permissionSetName: "Project",
+   auditAllowedChecks: true);
+```
+
+Each call registers:
+- Shared `EfCorePermissionMembershipStore<TDbContext>` as `IPermissionMembershipStore`.
+- Shared `EfCoreMfaElevationStore<TDbContext>` as `IMfaElevationStore`.
+- Domain-specific `EfCoreRolePermissionStore<TMask, TDbContext>` (`IRolePermissionStore<TMask>`) and `EfCoreSubjectPermissionOverrideStore<TMask, TDbContext>` (`ISubjectPermissionOverrideStore<TMask>`), partitioned by `permissionSetName`.
+- `PermissionPolicyEngine<TMask>` and `ScopedPermissionEvaluator<TMask>`.
+
+## Pruning Expired Step-Up MFA Elevations
+
+Run `PruneExpiredAsync(CancellationToken)` periodically from a background worker to delete expired `MfaElevationEntity` rows:
+
+```csharp
+var prunedCount = await efMfaElevationStore.PruneExpiredAsync(ct);
+```
+
+## Collation & Timezone Safety
+
+Because SQL Server and SQLite default collations can compare strings case-insensitively while tenant, subject, session, and scope keys must remain case-sensitive, all EF Core stores perform post-query `StringComparison.Ordinal` verification. All expiration and creation timestamps are stored as UTC ticks (`long`) driven by injected `TimeProvider`.
