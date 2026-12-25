@@ -1,0 +1,181 @@
+using Beskar.Permissions.Contracts.Interfaces;
+using Beskar.Permissions.Contracts.Models;
+using Beskar.Permissions.Contracts.Primitives;
+
+namespace Beskar.Permissions;
+
+/// <summary>
+/// Hierarchical, scoped authorization evaluator composing <see cref="IPermissionMembershipStore"/> (teams and project groups),
+/// <see cref="IRolePermissionStore{TMask}"/> (compile-time and runtime role definitions),
+/// <see cref="ISubjectPermissionOverrideStore{TMask}"/> (per-subject and per-group DB overrides),
+/// and <see cref="PermissionPolicyEngine{TMask}"/> (O(1) bitmask checks, explicit deny precedence, scope attenuation, MFA, and audit).
+/// </summary>
+/// <typeparam name="TMask">The compiled permission mask type.</typeparam>
+public sealed class ScopedPermissionEvaluator<TMask> : IScopedPermissionEvaluator<TMask>
+   where TMask : struct, IPermissionMask<TMask>
+{
+   private readonly PermissionPolicyEngine<TMask> _policyEngine;
+   private readonly IRolePermissionStore<TMask> _roleStore;
+   private readonly IPermissionMembershipStore? _membershipStore;
+   private readonly ISubjectPermissionOverrideStore<TMask>? _overrideStore;
+   private readonly IMfaElevationStore? _elevationStore;
+
+   /// <summary>Initializes a new <see cref="ScopedPermissionEvaluator{TMask}"/>.</summary>
+   public ScopedPermissionEvaluator(
+      PermissionPolicyEngine<TMask> policyEngine,
+      IRolePermissionStore<TMask> roleStore,
+      IPermissionMembershipStore? membershipStore = null,
+      ISubjectPermissionOverrideStore<TMask>? overrideStore = null,
+      IMfaElevationStore? elevationStore = null)
+   {
+      ArgumentNullException.ThrowIfNull(policyEngine);
+      ArgumentNullException.ThrowIfNull(roleStore);
+
+      _policyEngine = policyEngine;
+      _roleStore = roleStore;
+      _membershipStore = membershipStore;
+      _overrideStore = overrideStore;
+      _elevationStore = elevationStore;
+   }
+
+   /// <inheritdoc />
+   public IPermissionCatalog<TMask> Catalog => _policyEngine.Catalog;
+
+   /// <inheritdoc />
+   public async ValueTask<PermissionEvaluationResult<TMask>> EvaluateAsync(
+      ScopedPermissionEvaluationRequest<TMask> request,
+      CancellationToken ct = default)
+   {
+      ArgumentNullException.ThrowIfNull(request);
+
+      var evalReq = await BuildEvaluationRequestAsync(request, ct).ConfigureAwait(false);
+      return _policyEngine.Evaluate(in evalReq);
+   }
+
+   /// <inheritdoc />
+   public async ValueTask<PermissionEvaluationResult<TMask>> EvaluateWithConditionAsync<TContext>(
+      ScopedPermissionEvaluationRequest<TMask> request,
+      TContext context,
+      IPermissionCondition<TMask, TContext> condition,
+      CancellationToken ct = default)
+   {
+      ArgumentNullException.ThrowIfNull(request);
+      ArgumentNullException.ThrowIfNull(condition);
+
+      var evalReq = await BuildEvaluationRequestAsync(request, ct).ConfigureAwait(false);
+      return _policyEngine.EvaluateWithCondition(in evalReq, context, condition);
+   }
+
+   private async ValueTask<PermissionEvaluationRequest<TMask>> BuildEvaluationRequestAsync(
+      ScopedPermissionEvaluationRequest<TMask> request,
+      CancellationToken ct)
+   {
+      if (!request.IsAuthenticated)
+      {
+         return new PermissionEvaluationRequest<TMask>
+         {
+            IsAuthenticated = false,
+            SubjectId = request.SubjectId,
+            TenantId = request.TenantId,
+            TargetTenantId = request.TargetTenantId,
+            RequiredMask = request.RequiredMask,
+            Mode = request.Mode,
+            Resource = request.Resource,
+            Action = request.Action
+         };
+      }
+
+      var scopeHierarchy = request.ScopeHierarchy is { Length: > 0 }
+         ? request.ScopeHierarchy
+         : [PermissionScope.Global];
+
+      var memberships = _membershipStore is not null && !string.IsNullOrWhiteSpace(request.SubjectId)
+         ? await _membershipStore.ResolveMembershipsAsync(request.SubjectId, request.TenantId, scopeHierarchy, ct).ConfigureAwait(false)
+         : ResolvedSubjectMemberships.Empty;
+
+      var tokenRoles = request.TokenRoles ?? [];
+      _roleStore.ResolveRolesWithDenies(tokenRoles, out var tokenRoleGrants, out var tokenRoleDenies, request.TenantId);
+      _roleStore.ResolveRolesWithDenies(memberships.RoleNames, out var memberRoleGrants, out var memberRoleDenies, request.TenantId);
+
+      var overrides = _overrideStore is not null && (!string.IsNullOrWhiteSpace(request.SubjectId) || memberships.GroupIds.Length > 0)
+         ? await _overrideStore.ResolveOverridesAsync(
+            request.SubjectId ?? string.Empty,
+            memberships.GroupIds,
+            request.TenantId,
+            scopeHierarchy,
+            ct).ConfigureAwait(false)
+         : PermissionOverrideResolution<TMask>.Empty;
+
+      var tokenScopes = request.TokenScopes ?? [];
+      var hasExplicitScopes = tokenScopes.Length > 0;
+      var scopeMask = TMask.Empty;
+
+      for (var i = 0; i < tokenScopes.Length; i++)
+      {
+         var scopeStr = tokenScopes[i];
+
+         if (!string.IsNullOrEmpty(scopeStr) && _policyEngine.Catalog.TryParseScope(scopeStr.AsSpan(), out var parsed))
+         {
+            scopeMask = scopeMask.Union(parsed);
+         }
+      }
+
+      var combinedGrants = tokenRoleGrants
+         .Union(memberRoleGrants)
+         .Union(overrides.AdditionalGrants)
+         .Union(request.DirectGrants);
+
+      if (request.EmbeddedPermissionMask.HasValue)
+      {
+         combinedGrants = combinedGrants.Union(request.EmbeddedPermissionMask.Value);
+      }
+      else if (combinedGrants.IsEmpty && hasExplicitScopes)
+      {
+         combinedGrants = scopeMask;
+      }
+
+      var combinedDenies = tokenRoleDenies
+         .Union(memberRoleDenies)
+         .Union(overrides.ExplicitDenies)
+         .Union(request.DirectDenies);
+
+      var effectiveMfaVerifiedAt = request.MfaVerifiedAtUtc;
+
+      if ((request.RequireMfa || request.MaxMfaAge.HasValue)
+         && _elevationStore is not null
+         && !string.IsNullOrWhiteSpace(request.SubjectId))
+      {
+         var grant = await _elevationStore.GetActiveElevationAsync(
+            request.SubjectId,
+            request.TenantId,
+            request.SessionId,
+            scopeHierarchy,
+            ct).ConfigureAwait(false);
+
+         if (grant is not null && (!effectiveMfaVerifiedAt.HasValue || grant.VerifiedAtUtc > effectiveMfaVerifiedAt.Value))
+         {
+            effectiveMfaVerifiedAt = grant.VerifiedAtUtc;
+         }
+      }
+
+      return new PermissionEvaluationRequest<TMask>
+      {
+         IsAuthenticated = true,
+         SubjectId = request.SubjectId,
+         TenantId = request.TenantId,
+         TargetTenantId = request.TargetTenantId,
+         GrantedMask = combinedGrants,
+         ExplicitDenyMask = combinedDenies,
+         HasScopeAttenuation = request.AttenuateByTokenScopes && hasExplicitScopes,
+         ScopeAttenuationMask = scopeMask,
+         RequiredMask = request.RequiredMask,
+         Mode = request.Mode,
+         ExpandImplications = request.ExpandImplications,
+         RequireMfa = request.RequireMfa,
+         MaxMfaAge = request.MaxMfaAge,
+         MfaVerifiedAtUtc = effectiveMfaVerifiedAt,
+         Resource = request.Resource,
+         Action = request.Action
+      };
+   }
+}
