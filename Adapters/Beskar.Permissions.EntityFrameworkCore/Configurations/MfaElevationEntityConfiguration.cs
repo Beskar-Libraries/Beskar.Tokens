@@ -1,0 +1,28 @@
+using Beskar.Permissions.EntityFrameworkCore.Entities;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata.Builders;
+
+namespace Beskar.Permissions.EntityFrameworkCore.Configurations;
+
+/// <summary>
+/// Entity Framework Core fluent configuration for <see cref="MfaElevationEntity"/>.
+/// </summary>
+public sealed class MfaElevationEntityConfiguration : IEntityTypeConfiguration<MfaElevationEntity>
+{
+   /// <inheritdoc />
+   public void Configure(EntityTypeBuilder<MfaElevationEntity> builder)
+   {
+      builder.HasKey(static e => new { e.TenantId, e.SubjectId, e.SessionId, e.ScopeKey });
+
+      builder.Property(static e => e.TenantId).IsRequired().HasMaxLength(128);
+      builder.Property(static e => e.SubjectId).IsRequired().HasMaxLength(128);
+      builder.Property(static e => e.SessionId).IsRequired().HasMaxLength(128);
+      builder.Property(static e => e.ScopeKey).IsRequired().HasMaxLength(128);
+
+      builder.Property(static e => e.Method).HasMaxLength(64);
+      builder.Property(static e => e.VerifiedAtUtcTicks).IsRequired();
+      builder.Property(static e => e.ExpiresAtUtcTicks).IsRequired();
+
+      builder.HasIndex(static e => new { e.TenantId, e.SubjectId, e.ExpiresAtUtcTicks });
+   }
+}

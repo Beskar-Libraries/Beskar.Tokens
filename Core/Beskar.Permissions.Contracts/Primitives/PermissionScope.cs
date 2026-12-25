@@ -126,7 +126,7 @@ public readonly record struct PermissionScope : IEquatable<PermissionScope>, ISp
 
    /// <inheritdoc />
    public static bool TryParse(ReadOnlySpan<char> s, IFormatProvider? provider, out PermissionScope result)
-      => TryParse(s, provider, out result);
+      => TryParse(s, out result);
 
    /// <summary>Attempts to parse a canonical scope key span (empty span parses as <see cref="Global"/>).</summary>
    public static bool TryParse(ReadOnlySpan<char> value, out PermissionScope scope)
