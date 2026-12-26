@@ -114,9 +114,21 @@ public sealed class ActionTokenService : IActionTokenService
       }
 
       var expiresAt = now.Add(request.Lifetime);
-      var tokenId = string.IsNullOrWhiteSpace(request.TokenId)
-         ? Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture)
-         : request.TokenId;
+      string tokenId;
+
+      if (string.IsNullOrWhiteSpace(request.TokenId))
+      {
+         tokenId = Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+      }
+      else
+      {
+         if (!IsValidTokenId(request.TokenId.AsSpan()))
+         {
+            return new(TokenError.InvalidArgument("Action token TokenId cannot contain leading/trailing whitespace, control characters, or exceed 256 characters."));
+         }
+
+         tokenId = request.TokenId;
+      }
 
       Span<byte> masterKeyBuf = stackalloc byte[MaxSymmetricKeyBytes];
       Span<byte> derivedKey = stackalloc byte[32];
@@ -998,6 +1010,24 @@ public sealed class ActionTokenService : IActionTokenService
       }
 
       return false;
+   }
+
+   private static bool IsValidTokenId(ReadOnlySpan<char> tokenId)
+   {
+      if (tokenId.IsEmpty || tokenId.Length > 256 || char.IsWhiteSpace(tokenId[0]) || char.IsWhiteSpace(tokenId[^1]))
+      {
+         return false;
+      }
+
+      for (var i = 0; i < tokenId.Length; i++)
+      {
+         if (char.IsControl(tokenId[i]))
+         {
+            return false;
+         }
+      }
+
+      return !StrictJsonClaimsCodec.HasUnpairedSurrogates(tokenId);
    }
 
    private static bool ContainsInvalidHeaderChars(ReadOnlySpan<char> span)

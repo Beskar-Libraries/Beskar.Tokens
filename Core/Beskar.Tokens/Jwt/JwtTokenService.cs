@@ -69,6 +69,11 @@ public sealed class JwtTokenService : IJwtTokenService
          return new(TokenError.InvalidArgument("JWT Lifetime must be positive."));
       }
 
+      if (!string.IsNullOrEmpty(request.Type) && !IsValidHeaderType(request.Type.AsSpan()))
+      {
+         return new(TokenError.InvalidArgument("JWT Type header cannot contain control characters, be whitespace-only, or exceed 128 characters."));
+      }
+
       var customClaims = request.CustomClaims ?? [];
       var scopes = request.Scopes ?? [];
       var audiences = request.Audiences ?? [];
@@ -816,7 +821,7 @@ public sealed class JwtTokenService : IJwtTokenService
 
                   jti = reader.GetString();
 
-                  if (!string.IsNullOrWhiteSpace(jti) && !IsValidTokenId(jti.AsSpan()))
+                  if (!string.IsNullOrEmpty(jti) && !IsValidTokenId(jti.AsSpan()))
                   {
                      return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWT 'jti' claim contains invalid whitespace, control characters, or exceeds maximum length."));
                   }
@@ -1399,6 +1404,24 @@ public sealed class JwtTokenService : IJwtTokenService
       }
 
       return false;
+   }
+
+   private static bool IsValidHeaderType(ReadOnlySpan<char> typ)
+   {
+      if (typ.IsWhiteSpace() || typ.Length > 128)
+      {
+         return false;
+      }
+
+      for (var i = 0; i < typ.Length; i++)
+      {
+         if (char.IsControl(typ[i]))
+         {
+            return false;
+         }
+      }
+
+      return !StrictJsonClaimsCodec.HasUnpairedSurrogates(typ);
    }
 
    private static bool IsValidHeaderKeyId(ReadOnlySpan<char> keyId)

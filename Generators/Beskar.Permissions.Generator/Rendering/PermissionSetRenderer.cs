@@ -82,6 +82,9 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
       writer.WriteLineInterpolated($"{access} readonly struct {maskName} : global::Beskar.Permissions.Contracts.Interfaces.IPermissionMask<{globalMaskType}>");
       writer.OpenBody();
 
+      writer.WriteLineInterpolated($"private static readonly {backingMaskType} s_allMask = {FormatUnderlyingMaskCreation(backingMaskType, _spec.AllMask, _spec.BitWidth)};");
+      writer.WriteLine();
+
       writer.WriteLineInterpolated($"private readonly {backingMaskType} _mask;");
       writer.WriteLine();
 
@@ -89,25 +92,36 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
       writer.WriteLineInterpolated($"private {maskName}({backingMaskType} mask) => _mask = mask;");
       writer.WriteLine();
 
+      writer.WriteLine("[global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]");
+      writer.WriteLineInterpolated($"private static {backingMaskType} ValidateDefinedBits({backingMaskType} mask, string paramName)");
+      writer.OpenBody();
+      writer.WriteLine("if (!mask.Except(s_allMask).IsEmpty)");
+      writer.OpenBody();
+      writer.WriteLine("throw new global::System.ArgumentOutOfRangeException(paramName, \"Mask contains undefined permission bits outside All.\");");
+      writer.CloseBody();
+      writer.WriteLine("return mask;");
+      writer.CloseBody();
+      writer.WriteLine();
+
       if (_spec.BitWidth == 512)
       {
          writer.WriteLine("[global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]");
-         writer.WriteLineInterpolated($"public {maskName}(ulong lane0, ulong lane1, ulong lane2, ulong lane3, ulong lane4, ulong lane5, ulong lane6, ulong lane7) => _mask = new {backingMaskType}(lane0, lane1, lane2, lane3, lane4, lane5, lane6, lane7);");
+         writer.WriteLineInterpolated($"public {maskName}(ulong lane0, ulong lane1, ulong lane2, ulong lane3, ulong lane4, ulong lane5, ulong lane6, ulong lane7) => _mask = ValidateDefinedBits(new {backingMaskType}(lane0, lane1, lane2, lane3, lane4, lane5, lane6, lane7), nameof(lane0));");
       }
       else if (_spec.BitWidth == 256)
       {
          writer.WriteLine("[global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]");
-         writer.WriteLineInterpolated($"public {maskName}(ulong lane0, ulong lane1, ulong lane2, ulong lane3) => _mask = new {backingMaskType}(lane0, lane1, lane2, lane3);");
+         writer.WriteLineInterpolated($"public {maskName}(ulong lane0, ulong lane1, ulong lane2, ulong lane3) => _mask = ValidateDefinedBits(new {backingMaskType}(lane0, lane1, lane2, lane3), nameof(lane0));");
       }
       else
       {
          writer.WriteLine("[global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]");
-         writer.WriteLineInterpolated($"public {maskName}(ulong low, ulong high) => _mask = new {backingMaskType}(low, high);");
+         writer.WriteLineInterpolated($"public {maskName}(ulong low, ulong high) => _mask = ValidateDefinedBits(new {backingMaskType}(low, high), nameof(low));");
       }
 
       writer.WriteLine();
       writer.WriteLineInterpolated($"public static {maskName} Empty => default;");
-      writer.WriteLineInterpolated($"public static {maskName} All => {FormatMaskCreation(maskName, _spec.AllMask, _spec.BitWidth)};");
+      writer.WriteLineInterpolated($"public static {maskName} All => new(s_allMask);");
       writer.WriteLineInterpolated($"public static int BitCapacity => {capacity};");
       writer.WriteLine();
 
@@ -115,7 +129,7 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
       {
          var member = members[i];
          var bitMask = BitMask512Spec.FromBit(member.BitIndex);
-         writer.WriteLineInterpolated($"public static {maskName} {member.PropertyIdentifier} => {FormatMaskCreation(maskName, bitMask, _spec.BitWidth)};");
+         writer.WriteLineInterpolated($"public static {maskName} {member.PropertyIdentifier} => {FormatMaskCreation(backingMaskType, bitMask, _spec.BitWidth)};");
       }
 
       if (wildcards.Length > 0)
@@ -125,7 +139,7 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
          for (var i = 0; i < wildcards.Length; i++)
          {
             var wc = wildcards[i];
-            writer.WriteLineInterpolated($"public static {maskName} {wc.PropertyIdentifier} => {FormatMaskCreation(maskName, wc.Mask, _spec.BitWidth)};");
+            writer.WriteLineInterpolated($"public static {maskName} {wc.PropertyIdentifier} => {FormatMaskCreation(backingMaskType, wc.Mask, _spec.BitWidth)};");
          }
       }
 
@@ -136,11 +150,11 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
          for (var i = 0; i < roles.Length; i++)
          {
             var role = roles[i];
-            writer.WriteLineInterpolated($"public static {maskName} {role.PropertyIdentifier} => {FormatMaskCreation(maskName, role.Mask, _spec.BitWidth)};");
+            writer.WriteLineInterpolated($"public static {maskName} {role.PropertyIdentifier} => {FormatMaskCreation(backingMaskType, role.Mask, _spec.BitWidth)};");
 
             if (role.DenyPropertyIdentifier is not null)
             {
-               writer.WriteLineInterpolated($"public static {maskName} {role.DenyPropertyIdentifier} => {FormatMaskCreation(maskName, role.DenyMask, _spec.BitWidth)};");
+               writer.WriteLineInterpolated($"public static {maskName} {role.DenyPropertyIdentifier} => {FormatMaskCreation(backingMaskType, role.DenyMask, _spec.BitWidth)};");
             }
          }
       }
@@ -181,7 +195,7 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
          writer.WriteLine();
 
          writer.WriteLine("[global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]");
-         writer.WriteLineInterpolated($"public static {maskName} FromFlags256Pair(global::Beskar.Memory.Flags.Flags256 low, global::Beskar.Memory.Flags.Flags256 high) => new({backingMaskType}.FromFlags256Pair(low, high));");
+         writer.WriteLineInterpolated($"public static {maskName} FromFlags256Pair(global::Beskar.Memory.Flags.Flags256 low, global::Beskar.Memory.Flags.Flags256 high) => new(ValidateDefinedBits({backingMaskType}.FromFlags256Pair(low, high), nameof(low)));");
       }
       else
       {
@@ -195,7 +209,7 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
          writer.WriteLine();
 
          writer.WriteLine("[global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]");
-         writer.WriteLineInterpolated($"public static {maskName} FromFlags{flagsSuffix}({flagsType} flags) => new({backingMaskType}.FromFlags{flagsSuffix}(flags));");
+         writer.WriteLineInterpolated($"public static {maskName} FromFlags{flagsSuffix}({flagsType} flags) => new(ValidateDefinedBits({backingMaskType}.FromFlags{flagsSuffix}(flags), nameof(flags)));");
       }
       writer.WriteLine();
 
@@ -204,7 +218,7 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
       writer.WriteLine();
 
       writer.WriteLine("[global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]");
-      writer.WriteLineInterpolated($"public static {maskName} FromUnderlyingMask({backingMaskType} mask) => new(mask);");
+      writer.WriteLineInterpolated($"public static {maskName} FromUnderlyingMask({backingMaskType} mask) => new(ValidateDefinedBits(mask, nameof(mask)));");
       writer.WriteLine();
 
       writer.WriteLine("[global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]");
@@ -242,7 +256,14 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
       writer.WriteLine();
 
       writer.WriteLine("[global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]");
-      writer.WriteLineInterpolated($"public {maskName} WithBit(int bitIndex) => new(_mask.WithBit(bitIndex));");
+      writer.WriteLineInterpolated($"public {maskName} WithBit(int bitIndex)");
+      writer.OpenBody();
+      writer.WriteLine("if (!s_allMask.HasBit(bitIndex))");
+      writer.OpenBody();
+      writer.WriteLine("throw new global::System.ArgumentOutOfRangeException(nameof(bitIndex), \"Bit index does not correspond to a defined permission in this permission set.\");");
+      writer.CloseBody();
+      writer.WriteLine("return new(_mask.WithBit(bitIndex));");
+      writer.CloseBody();
       writer.WriteLine();
 
       writer.WriteLine("[global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]");
@@ -277,7 +298,7 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
       writer.WriteLineInterpolated($"public {maskName} SymmetricExcept({maskName} other) => new(_mask.SymmetricExcept(other._mask));");
       writer.WriteLine();
 
-      RenderExpandImplications(ref writer, maskName, members);
+      RenderExpandImplications(ref writer, maskName, backingMaskType, members);
       writer.WriteLine();
 
       RenderTryParseScope(ref writer, maskName, globalMaskType, members, wildcards);
@@ -371,7 +392,7 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
       writer.CloseBody();
    }
 
-   private void RenderExpandImplications(ref CodeTextWriter writer, string maskName, PermissionMemberSpec[] members)
+   private void RenderExpandImplications(ref CodeTextWriter writer, string maskName, string backingMaskType, PermissionMemberSpec[] members)
    {
       writer.WriteLineInterpolated($"public {maskName} ExpandImplications()");
       writer.OpenBody();
@@ -404,7 +425,7 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
          var bitStr = member.BitIndex.ToString(CultureInfo.InvariantCulture);
          writer.WriteLineInterpolated($"if (_mask.HasBit({bitStr}))");
          writer.OpenBody();
-         writer.WriteLineInterpolated($"result = result.Union({FormatMaskCreation(maskName, member.ImpliedClosure, _spec.BitWidth)});");
+         writer.WriteLineInterpolated($"result = result.Union({FormatMaskCreation(backingMaskType, member.ImpliedClosure, _spec.BitWidth)});");
          writer.CloseBody();
       }
 
@@ -879,14 +900,17 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
          ? "global::" + typeName
          : "global::" + _spec.Namespace + "." + typeName;
 
-   private static string FormatMaskCreation(string maskName, BitMask512Spec mask, int bitWidth)
+   private static string FormatMaskCreation(string backingMaskType, BitMask512Spec mask, int bitWidth)
+      => "new(" + FormatUnderlyingMaskCreation(backingMaskType, mask, bitWidth) + ")";
+
+   private static string FormatUnderlyingMaskCreation(string backingMaskType, BitMask512Spec mask, int bitWidth)
    {
       if (bitWidth == 512)
       {
          return string.Format(
             CultureInfo.InvariantCulture,
             "new {0}(0x{1:X16}UL, 0x{2:X16}UL, 0x{3:X16}UL, 0x{4:X16}UL, 0x{5:X16}UL, 0x{6:X16}UL, 0x{7:X16}UL, 0x{8:X16}UL)",
-            maskName,
+            backingMaskType,
             mask.Lane0,
             mask.Lane1,
             mask.Lane2,
@@ -902,7 +926,7 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
          return string.Format(
             CultureInfo.InvariantCulture,
             "new {0}(0x{1:X16}UL, 0x{2:X16}UL, 0x{3:X16}UL, 0x{4:X16}UL)",
-            maskName,
+            backingMaskType,
             mask.Lane0,
             mask.Lane1,
             mask.Lane2,
@@ -912,7 +936,7 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
       return string.Format(
          CultureInfo.InvariantCulture,
          "new {0}(0x{1:X16}UL, 0x{2:X16}UL)",
-         maskName,
+         backingMaskType,
          mask.Lane0,
          mask.Lane1);
    }
@@ -953,7 +977,7 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
                break;
 
             default:
-               if (ch == '\u0085' || ch == '\u2028' || ch == '\u2029' || char.IsControl(ch))
+               if (ch == '\u0085' || ch == '\u2028' || ch == '\u2029' || char.IsControl(ch) || char.IsSurrogate(ch))
                {
                   sb.Append("\\u");
                   sb.Append(((int)ch).ToString("X4", CultureInfo.InvariantCulture));

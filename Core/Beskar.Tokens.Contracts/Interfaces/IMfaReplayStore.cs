@@ -24,14 +24,5 @@ public interface IMfaReplayStore
    /// Atomically verifies that <paramref name="subjectKey"/> is not locked out at <paramref name="nowUtc"/> and clears failure counters.
    /// Returns <see langword="false"/> if the subject is locked out or fail-closed capacity protection is active.
    /// </summary>
-   public bool TryResetFailuresIfNotLockedOut(string subjectKey, DateTimeOffset nowUtc)
-   {
-      if (IsLockedOut(subjectKey, nowUtc, out _))
-      {
-         return false;
-      }
-
-      ResetFailures(subjectKey);
-      return true;
-   }
+   public bool TryResetFailuresIfNotLockedOut(string subjectKey, DateTimeOffset nowUtc);
 }

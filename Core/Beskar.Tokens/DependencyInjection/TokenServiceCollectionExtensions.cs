@@ -28,23 +28,34 @@ public static class TokenServiceCollectionExtensions
          TotpOptions? totpOptions = null,
          ActionTokenOptions? actionTokenOptions = null,
          PasswordHasherOptions? passwordHasherOptions = null,
-         InMemoryPasswordPepperProvider? passwordPepperTemplate = null)
+         InMemoryPasswordPepperProvider? passwordPepperTemplate = null,
+         TimeSpan? revocationClockSkewGrace = null)
       {
          ArgumentNullException.ThrowIfNull(services);
 
+         if (revocationClockSkewGrace.HasValue && revocationClockSkewGrace.Value < TimeSpan.Zero)
+         {
+            throw new ArgumentOutOfRangeException(nameof(revocationClockSkewGrace), "Clock skew grace cannot be negative.");
+         }
+
+         var symmetricSnapshot = symmetricKeyTemplate?.Clone();
+         var pepperSnapshot = passwordPepperTemplate?.Clone();
+
          services.TryAddSingleton(TimeProvider.System);
          services.TryAddSingleton<IEd25519Provider>(Ed25519Provider.Instance);
-         services.TryAddSingleton<ITokenRevocationProvider>(static sp =>
-            new InMemoryTokenRevocationProvider(sp.GetService<TimeProvider>()));
+         services.TryAddSingleton<ITokenRevocationProvider>(sp =>
+            new InMemoryTokenRevocationProvider(
+               sp.GetService<TimeProvider>(),
+               clockSkewGrace: revocationClockSkewGrace));
          services.TryAddSingleton<IApiKeyStore>(static _ => new InMemoryApiKeyStore());
          services.TryAddSingleton<IMfaReplayStore>(static sp =>
             new InMemoryMfaReplayStore(sp.GetService<TimeProvider>()));
          services.TryAddSingleton<IOneTimeTokenConsumptionStore>(static sp =>
             new InMemoryOneTimeTokenConsumptionStore(sp.GetService<TimeProvider>()));
 
-         if (symmetricKeyTemplate is not null)
+         if (symmetricSnapshot is not null)
          {
-            services.TryAddSingleton<ISymmetricTokenKeyProvider>(sp => symmetricKeyTemplate.Clone(sp.GetService<TimeProvider>()));
+            services.TryAddSingleton<ISymmetricTokenKeyProvider>(sp => symmetricSnapshot.Clone(sp.GetService<TimeProvider>()));
          }
          else
          {
@@ -99,9 +110,9 @@ public static class TokenServiceCollectionExtensions
                sp.GetService<TimeProvider>(),
                actionTokenOptions));
 
-         if (passwordPepperTemplate is not null)
+         if (pepperSnapshot is not null)
          {
-            services.TryAddSingleton<IPasswordPepperProvider>(_ => passwordPepperTemplate.Clone());
+            services.TryAddSingleton<IPasswordPepperProvider>(_ => pepperSnapshot.Clone());
          }
 
          services.TryAddSingleton<IPasswordHasher>(sp =>

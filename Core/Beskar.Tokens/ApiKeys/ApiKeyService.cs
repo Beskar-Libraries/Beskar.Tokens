@@ -341,7 +341,9 @@ public sealed class ApiKeyService : IApiKeyService
          return new(TokenError.KeyNotFound(publicId));
       }
 
-      if (existing.Status == ApiKeyStatus.Revoked || existing.RevokedAtUtc.HasValue)
+      if (existing.Status == ApiKeyStatus.Revoked
+         || existing.RevokedAtUtc.HasValue
+         || (_revocationProvider is not null && _revocationProvider.IsRevoked(existing.PublicId.AsSpan())))
       {
          return new(TokenError.Revoked("Cannot rotate a revoked API key."));
       }
@@ -425,6 +427,12 @@ public sealed class ApiKeyService : IApiKeyService
       {
          await RollbackMintedKeyAsync(minted.Success.Record, now).ConfigureAwait(false);
          return new(updateResult.Error);
+      }
+
+      if (_revocationProvider is not null && _revocationProvider.IsRevoked(existing.PublicId.AsSpan()))
+      {
+         await RollbackMintedKeyAsync(minted.Success.Record, now).ConfigureAwait(false);
+         return new(TokenError.Revoked("Cannot rotate a revoked API key."));
       }
 
       if (gracePeriod == TimeSpan.Zero)

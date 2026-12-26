@@ -302,26 +302,18 @@ internal static class StrictJsonClaimsCodec
 
       var str = reader.GetString();
 
-      if (string.IsNullOrEmpty(str) || !IsRfc3339Structure(str.AsSpan()))
+      if (string.IsNullOrEmpty(str))
       {
          return false;
       }
 
-      if (!DateTimeOffset.TryParse(
-         str,
-         CultureInfo.InvariantCulture,
-         DateTimeStyles.RoundtripKind,
-         out var parsed))
-      {
-         return false;
-      }
-
-      timestampUtc = parsed.ToUniversalTime();
-      return true;
+      return TryParseRfc3339ExactUtc(str.AsSpan(), out timestampUtc);
    }
 
-   private static bool IsRfc3339Structure(ReadOnlySpan<char> value)
+   private static bool TryParseRfc3339ExactUtc(ReadOnlySpan<char> value, out DateTimeOffset timestampUtc)
    {
+      timestampUtc = default;
+
       if (value.Length < 20 || value.Length > 64)
       {
          return false;
@@ -342,14 +334,17 @@ internal static class StrictJsonClaimsCodec
          return false;
       }
 
+      var year = ((value[0] - '0') * 1000) + ((value[1] - '0') * 100) + ((value[2] - '0') * 10) + (value[3] - '0');
       var month = ((value[5] - '0') * 10) + (value[6] - '0');
       var day = ((value[8] - '0') * 10) + (value[9] - '0');
       var hour = ((value[11] - '0') * 10) + (value[12] - '0');
       var minute = ((value[14] - '0') * 10) + (value[15] - '0');
       var second = ((value[17] - '0') * 10) + (value[18] - '0');
 
-      if (month is < 1 or > 12
-         || day is < 1 or > 31
+      if (year < 1
+         || month is < 1 or > 12
+         || day < 1
+         || day > DateTime.DaysInMonth(year, month)
          || hour > 23
          || minute > 59
          || second > 59)
@@ -358,14 +353,24 @@ internal static class StrictJsonClaimsCodec
       }
 
       var pos = 19;
+      var fracTicks = 0L;
 
       if (pos < value.Length && value[pos] == '.')
       {
          pos++;
          var fracDigits = 0;
+         var scale = 1_000_000L;
 
          while (pos < value.Length && IsAsciiDigit(value[pos]))
          {
+            var digit = value[pos] - '0';
+
+            if (scale > 0)
+            {
+               fracTicks += digit * scale;
+               scale /= 10;
+            }
+
             pos++;
             fracDigits++;
          }
@@ -381,12 +386,13 @@ internal static class StrictJsonClaimsCodec
          return false;
       }
 
+      long offsetTicks;
+
       if ((value[pos] == 'Z' || value[pos] == 'z') && pos == value.Length - 1)
       {
-         return true;
+         offsetTicks = 0L;
       }
-
-      if ((value[pos] == '+' || value[pos] == '-')
+      else if ((value[pos] == '+' || value[pos] == '-')
          && pos + 6 == value.Length
          && IsAsciiDigit(value[pos + 1]) && IsAsciiDigit(value[pos + 2])
          && value[pos + 3] == ':'
@@ -394,10 +400,30 @@ internal static class StrictJsonClaimsCodec
       {
          var offsetHour = ((value[pos + 1] - '0') * 10) + (value[pos + 2] - '0');
          var offsetMinute = ((value[pos + 4] - '0') * 10) + (value[pos + 5] - '0');
-         return offsetHour <= 23 && offsetMinute <= 59;
+
+         if (offsetHour > 23 || offsetMinute > 59)
+         {
+            return false;
+         }
+
+         var absOffsetTicks = (offsetHour * TimeSpan.TicksPerHour) + (offsetMinute * TimeSpan.TicksPerMinute);
+         offsetTicks = value[pos] == '+' ? absOffsetTicks : -absOffsetTicks;
+      }
+      else
+      {
+         return false;
       }
 
-      return false;
+      var localTicks = new DateTime(year, month, day, hour, minute, second, DateTimeKind.Utc).Ticks + fracTicks;
+      var utcTicks = localTicks - offsetTicks;
+
+      if (utcTicks < DateTimeOffset.MinValue.UtcTicks || utcTicks > DateTimeOffset.MaxValue.UtcTicks)
+      {
+         return false;
+      }
+
+      timestampUtc = new DateTimeOffset(utcTicks, TimeSpan.Zero);
+      return true;
    }
 
    private static bool IsAsciiDigit(char ch)
@@ -432,6 +458,14 @@ internal static class StrictJsonClaimsCodec
                if (long.TryParse(claim.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var longVal))
                {
                   writer.WriteNumber(claim.Name, longVal);
+               }
+               else if (ulong.TryParse(claim.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var ulongVal))
+               {
+                  writer.WriteNumber(claim.Name, ulongVal);
+               }
+               else if (decimal.TryParse(claim.Value, NumberStyles.Number, CultureInfo.InvariantCulture, out var decVal))
+               {
+                  writer.WriteNumber(claim.Name, decVal);
                }
                else if (double.TryParse(claim.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var dblVal)
                   && double.IsFinite(dblVal))

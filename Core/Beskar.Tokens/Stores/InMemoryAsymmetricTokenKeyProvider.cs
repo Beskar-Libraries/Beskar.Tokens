@@ -207,9 +207,9 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       {
          rsa.ImportFromPem(pem);
 
-         if (rsa.KeySize < 2048)
+         if (rsa.KeySize is < 2048 or > 8192)
          {
-            throw new ArgumentException($"RSA key size {rsa.KeySize} bits is below the minimum 2048-bit requirement.", nameof(pem));
+            throw new ArgumentException($"RSA key size {rsa.KeySize} bits must be between 2048 and 8192 bits.", nameof(pem));
          }
 
          var algorithm = rsa.KeySize switch
@@ -1065,6 +1065,11 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
                return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Key '{entry.KeyId}' has expired."));
             }
 
+            if (entry.PinnedJwtAlgorithm.HasValue)
+            {
+               return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, $"Key '{entry.KeyId}' is pinned to JWT verification and cannot be used for PASETO v3.public."));
+            }
+
             if (entry.Ecdsa is null || entry.CompressedP384PublicKey is null)
             {
                return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, $"Key '{entry.KeyId}' is not an ECDSA P-384 key."));
@@ -1078,6 +1083,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          foreach (var entry in _keys.Values)
          {
             if (entry.IsRevoked
+               || entry.PinnedJwtAlgorithm.HasValue
                || (entry.ExpiresAtUtc.HasValue && now >= entry.ExpiresAtUtc.Value)
                || entry.Ecdsa is null
                || entry.CompressedP384PublicKey is null)
@@ -1212,6 +1218,11 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
                return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Key '{entry.KeyId}' has expired."));
             }
 
+            if (entry.PinnedJwtAlgorithm.HasValue)
+            {
+               return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, $"Key '{entry.KeyId}' is pinned to JWT verification and cannot be used for PASETO v4.public."));
+            }
+
             if (entry.Algorithm != AsymmetricKeyAlgorithm.Ed25519)
             {
                return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, $"Key '{entry.KeyId}' is not an Ed25519 key."));
@@ -1225,6 +1236,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          foreach (var entry in _keys.Values)
          {
             if (entry.IsRevoked
+               || entry.PinnedJwtAlgorithm.HasValue
                || (entry.ExpiresAtUtc.HasValue && now >= entry.ExpiresAtUtc.Value)
                || entry.Algorithm != AsymmetricKeyAlgorithm.Ed25519)
             {

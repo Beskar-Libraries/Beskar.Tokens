@@ -308,7 +308,8 @@ public sealed class PasetoTokenService : IPasetoTokenService
 
       if (!TrySplitPaseto(token, opts.MaxTokenLength, out var version, out var purpose, out var bodySegment, out var footerSegment, out var splitError))
       {
-         EmitAudit(now, TokenAuditAction.PasetoValidationFailed, TokenFormat.PasetoV4Local, null, null, null, null, succeeded: false, splitError.Code, splitError.Message);
+         var inferredFormat = InferFormatFromPrefix(token);
+         EmitAudit(now, TokenAuditAction.PasetoValidationFailed, inferredFormat, null, null, null, null, succeeded: false, splitError.Code, splitError.Message);
          return new(splitError);
       }
 
@@ -894,7 +895,7 @@ public sealed class PasetoTokenService : IPasetoTokenService
 
                   jti = reader.GetString();
 
-                  if (!string.IsNullOrWhiteSpace(jti) && !IsValidTokenId(jti.AsSpan()))
+                  if (!string.IsNullOrEmpty(jti) && !IsValidTokenId(jti.AsSpan()))
                   {
                      return new(TokenError.Create(TokenErrorCode.InvalidPayload, "PASETO 'jti' claim contains invalid whitespace, control characters, or exceeds maximum length."));
                   }
@@ -1575,6 +1576,26 @@ public sealed class PasetoTokenService : IPasetoTokenService
       }
 
       return true;
+   }
+
+   private static TokenFormat InferFormatFromPrefix(ReadOnlySpan<char> token)
+   {
+      if (token.StartsWith("v3.local.", StringComparison.Ordinal))
+      {
+         return TokenFormat.PasetoV3Local;
+      }
+
+      if (token.StartsWith("v3.public.", StringComparison.Ordinal))
+      {
+         return TokenFormat.PasetoV3Public;
+      }
+
+      if (token.StartsWith("v4.public.", StringComparison.Ordinal))
+      {
+         return TokenFormat.PasetoV4Public;
+      }
+
+      return TokenFormat.PasetoV4Local;
    }
 
    private static bool IsVersionAllowed(PasetoVersion version, PasetoVersion[]? allowed)

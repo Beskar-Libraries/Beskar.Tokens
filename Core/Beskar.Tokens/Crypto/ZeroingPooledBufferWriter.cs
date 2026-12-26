@@ -32,7 +32,7 @@ internal sealed class ZeroingPooledBufferWriter : IBufferWriter<byte>, IDisposab
    {
       ObjectDisposedException.ThrowIf(_disposed, this);
 
-      if (count < 0 || _written + count > _buffer.Length)
+      if (count < 0 || count > _buffer.Length - _written)
       {
          throw new ArgumentOutOfRangeException(nameof(count));
       }

@@ -195,9 +195,10 @@ public sealed class InMemoryMfaReplayStore : IMfaReplayStore
 
          if (maxFailedAttempts > 0 && lockoutDuration > TimeSpan.Zero && state.FailedAttempts >= maxFailedAttempts)
          {
-            state.LockoutUntilTicks = lockoutDuration > DateTimeOffset.MaxValue - nowUtc
+            var nextLockoutTicks = lockoutDuration > DateTimeOffset.MaxValue - nowUtc
                ? DateTimeOffset.MaxValue.UtcTicks
                : nowUtc.Add(lockoutDuration).UtcTicks;
+            state.LockoutUntilTicks = Math.Max(state.LockoutUntilTicks, nextLockoutTicks);
             return true;
          }
 

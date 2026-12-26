@@ -22,40 +22,13 @@ public interface IApiKeyStore
    /// Atomically transitions an API key from <paramref name="expectedStatus"/> to <paramref name="newStatus"/>
    /// without overwriting concurrent hash/pepper or <see cref="ApiKeyRecord.LastUsedAtUtc"/> updates.
    /// </summary>
-   public async ValueTask<VoidResult<TokenError>> TryTransitionStatusAsync(
+   public ValueTask<VoidResult<TokenError>> TryTransitionStatusAsync(
       string publicId,
       ApiKeyStatus expectedStatus,
       ApiKeyStatus newStatus,
       DateTimeOffset? newExpiresAtUtc,
       DateTimeOffset? revokedAtUtc,
-      CancellationToken ct = default)
-   {
-      var existing = await FindByPublicIdAsync(publicId, ct).ConfigureAwait(false);
-
-      if (existing is null)
-      {
-         return new(TokenError.KeyNotFound(publicId));
-      }
-
-      if (existing.Status == ApiKeyStatus.Revoked || existing.RevokedAtUtc.HasValue)
-      {
-         return new(TokenError.Revoked("Cannot transition a revoked API key."));
-      }
-
-      if (existing.Status != expectedStatus)
-      {
-         return new(TokenError.InvalidArgument("API key status does not match the expected state for this transition."));
-      }
-
-      var updated = existing with
-      {
-         Status = newStatus,
-         ExpiresAtUtc = newExpiresAtUtc,
-         RevokedAtUtc = revokedAtUtc ?? existing.RevokedAtUtc
-      };
-
-      return await UpdateAsync(updated, ct).ConfigureAwait(false);
-   }
+      CancellationToken ct = default);
 
    /// <summary>
    /// Atomically advances <see cref="ApiKeyRecord.LastUsedAtUtc"/> without overwriting concurrent status or expiry transitions.

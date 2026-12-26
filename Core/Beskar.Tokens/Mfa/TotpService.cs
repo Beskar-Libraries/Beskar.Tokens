@@ -304,7 +304,12 @@ public sealed class TotpService : ITotpService
                return new(err);
             }
 
-            _replayStore.TryResetFailuresIfNotLockedOut(subjectKey, now);
+            if (!_replayStore.TryResetFailuresIfNotLockedOut(subjectKey, now))
+            {
+               var lockErr = TokenError.Create(TokenErrorCode.LockedOut, "MFA verification is temporarily locked out due to repeated failures.");
+               EmitAudit(now, TokenAuditAction.TotpLockedOut, TokenFormat.Totp, subjectKey, succeeded: false, lockErr.Code, lockErr.Message);
+               return new(lockErr);
+            }
          }
          else if (!string.IsNullOrWhiteSpace(subjectKey) && _replayStore is not null)
          {
@@ -529,6 +534,11 @@ public sealed class TotpService : ITotpService
             {
                return new(pepperRes.Error);
             }
+
+            if (string.IsNullOrWhiteSpace(pepperKeyId) || pepperLen is < 16 or > 128)
+            {
+               return new(TokenError.InvalidArgument("Recovery code pepper key must have a non-empty identifier and length between 16 and 128 bytes."));
+            }
          }
 
          for (var i = 0; i < count; i++)
@@ -644,6 +654,17 @@ public sealed class TotpService : ITotpService
                         continue;
                      }
 
+                     if (exportedLen is < 16 or > 128)
+                     {
+                        CryptographicOperations.ZeroMemory(pepperBuf);
+                        loadedPepperKeyId = null;
+                        loadedPepperLen = 0;
+                        hasActivePepper = false;
+                        activePepperLen = 0;
+                        lastKeyError = TokenError.InvalidArgument("Recovery code pepper key length must be between 16 and 128 bytes.");
+                        continue;
+                     }
+
                      loadedPepperKeyId = entry.PepperKeyId;
                      loadedPepperLen = exportedLen;
                      hasActivePepper = false;
@@ -666,6 +687,17 @@ public sealed class TotpService : ITotpService
                         hasActivePepper = false;
                         activePepperLen = 0;
                         lastKeyError = exp.Error;
+                        continue;
+                     }
+
+                     if (exportedLen is < 16 or > 128)
+                     {
+                        CryptographicOperations.ZeroMemory(pepperBuf);
+                        loadedPepperKeyId = null;
+                        loadedPepperLen = 0;
+                        hasActivePepper = false;
+                        activePepperLen = 0;
+                        lastKeyError = TokenError.InvalidArgument("Recovery code pepper key length must be between 16 and 128 bytes.");
                         continue;
                      }
 
