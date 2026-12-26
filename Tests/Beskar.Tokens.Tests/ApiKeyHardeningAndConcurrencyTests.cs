@@ -1,6 +1,7 @@
 using Beskar.Memory.Results;
 using Beskar.Tokens.ApiKeys;
 using Beskar.Tokens.Contracts.Enums;
+using Beskar.Tokens.Contracts.Interfaces;
 using Beskar.Tokens.Contracts.Models;
 using Beskar.Tokens.Crypto;
 using Beskar.Tokens.Stores;
@@ -298,6 +299,34 @@ public sealed class ApiKeyHardeningAndConcurrencyTests
       store.OnFindByPublicIdAsync = null;
       await Assert.That(undefinedStatusRes.Failed).IsTrue();
       await Assert.That(undefinedStatusRes.Error.Code).IsEqualTo(TokenErrorCode.Revoked);
+   }
+
+   [Test]
+   public async Task RotateAsyncRejectsKeysRevokedInRevocationProviderAndEnforcesAbstractStoreContracts()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+      using var pepper = InMemorySymmetricTokenKeyProvider.CreateRandom(32, "rot-rev", clock);
+      var store = new InMemoryApiKeyStore();
+      var revocations = new InMemoryTokenRevocationProvider(clock);
+      var service = new ApiKeyService(store, pepper, revocations, timeProvider: clock);
+
+      var issued = (await service.CreateAsync(new ApiKeyCreateRequest
+      {
+         OwnerId = "owner-1",
+         TenantId = "acme",
+         Scopes = ["orders:read"]
+      })).Success;
+
+      revocations.Revoke(issued.Record.PublicId, clock.GetUtcNow().AddHours(1));
+
+      var rotateRes = await service.RotateAsync(issued.Record.PublicId, TimeSpan.FromMinutes(10));
+      var ownerKeys = await store.ListByOwnerAsync("owner-1", "acme");
+
+      await Assert.That(rotateRes.Failed).IsTrue();
+      await Assert.That(rotateRes.Error.Code).IsEqualTo(TokenErrorCode.Revoked);
+      await Assert.That(ownerKeys.Count).IsEqualTo(1);
+      await Assert.That(typeof(IApiKeyStore).GetMethod(nameof(IApiKeyStore.TryTransitionStatusAsync))!.IsAbstract).IsTrue();
+      await Assert.That(typeof(IMfaReplayStore).GetMethod(nameof(IMfaReplayStore.TryResetFailuresIfNotLockedOut))!.IsAbstract).IsTrue();
    }
 
    private static string BuildSignedChecksumKey(string prefix, string env, string publicId, string secret)

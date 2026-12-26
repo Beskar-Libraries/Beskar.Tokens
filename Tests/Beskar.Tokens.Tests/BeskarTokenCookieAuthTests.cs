@@ -144,4 +144,20 @@ public sealed class BeskarTokenCookieAuthTests
       await Assert.That(validCtx.GetBeskarAuthContext().IsAuthenticated).IsTrue();
       await Assert.That(validCtx.GetBeskarAuthContext().SubjectId).IsEqualTo("user:victim");
    }
+
+   [Test]
+   public async Task MiddlewareRejectsCookieAndInvalidHttpDelimiterApiKeyHeaderNames()
+   {
+      RequestDelegate next = static _ => Task.CompletedTask;
+      string[] invalidHeaderNames = ["Cookie", "cookie", "X-Api(Key)", "X-Api/Key", "X-Api;Key", "X-Api=Key"];
+
+      for (var i = 0; i < invalidHeaderNames.Length; i++)
+      {
+         var name = invalidHeaderNames[i];
+         await Assert.That(() => new BeskarTokenAuthenticationMiddleware(next, options: new BeskarTokenAuthOptions
+         {
+            ApiKeyHeaderName = name
+         })).Throws<ArgumentException>();
+      }
+   }
 }

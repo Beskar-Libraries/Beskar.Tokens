@@ -12,6 +12,7 @@ using Beskar.Permissions.Contracts.Interfaces;
 using Beskar.Permissions.Contracts.Models;
 using Beskar.Permissions.Contracts.Primitives;
 using Beskar.Permissions.DependencyInjection;
+using Beskar.Pipelines.Auth;
 using Beskar.Pipelines.Contracts.Models;
 using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Contracts.Interfaces;
@@ -1060,6 +1061,206 @@ public sealed class AdaptersHardeningTests
             var body = await resp.Content.ReadAsStringAsync();
             await Assert.That(body.Contains("TenantMismatch", StringComparison.Ordinal)).IsTrue();
          }
+      }
+      finally
+      {
+         await app.StopAsync();
+      }
+   }
+
+   [Test]
+   public async Task AuthenticatingScopelessApiKeyDoesNotAffectScopelessJwtPrincipals()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 8, 1, 12, 0, 0, TimeSpan.Zero));
+      using var sym = InMemorySymmetricTokenKeyProvider.CreateRandom(32, "scp-iso", clock);
+      var jwt = new JwtTokenService(sym, timeProvider: clock);
+      var paseto = new PasetoTokenService(sym, timeProvider: clock);
+      var apiKeyStore = new InMemoryApiKeyStore();
+      var apiKeys = new ApiKeyService(apiKeyStore, sym, timeProvider: clock);
+      var auth = new CompositePipelineTokenAuthenticator(jwt, paseto, apiKeys, clock);
+
+      var scopelessApiKey = (await apiKeys.CreateAsync(new ApiKeyCreateRequest
+      {
+         OwnerId = "svc:empty",
+         TenantId = "acme",
+         Scopes = []
+      })).Success.PlaintextKey;
+
+      await Assert.That(auth.TryAuthenticate(scopelessApiKey.AsSpan(), out var apiKeyPrincipal)).IsTrue();
+      await Assert.That(apiKeyPrincipal).IsNotNull();
+
+      var apiKeyIssueThrew = false;
+
+      try
+      {
+         _ = auth.IssueToken(apiKeyPrincipal!);
+      }
+      catch (ArgumentException)
+      {
+         apiKeyIssueThrew = true;
+      }
+
+      await Assert.That(apiKeyIssueThrew).IsTrue();
+
+      var adminJwt = jwt.Issue(new JwtIssueRequest
+      {
+         Subject = "user:admin",
+         TenantId = "acme",
+         Roles = ["Admin"],
+         Scopes = [],
+         Lifetime = TimeSpan.FromMinutes(15)
+      }).Success!;
+
+      await Assert.That(auth.TryAuthenticate(adminJwt.AsSpan(), out var jwtPrincipal)).IsTrue();
+      await Assert.That(jwtPrincipal).IsNotNull();
+
+      var roleStore = new InMemoryRolePermissionStore<TestApiPermissionMask>(TestApiPermissionCatalog.Instance);
+      roleStore.SetRole("Admin", TestApiPermissionMask.AdminRoot, "acme");
+      var engine = new PermissionPolicyEngine<TestApiPermissionMask>(TestApiPermissionCatalog.Instance, clock);
+      var evaluator = new ScopedPermissionEvaluator<TestApiPermissionMask>(engine, roleStore);
+
+      var allowCheck = await evaluator.EvaluateAsync(jwtPrincipal!, TestApiPermissionMask.AdminRoot);
+      var noneCheck = await evaluator.EvaluateAsync(jwtPrincipal!, TestApiPermissionMask.AdminRoot, mode: PermissionCheckMode.None);
+      var syncNoneCheck = engine.Evaluate(jwtPrincipal!, roleStore, TestApiPermissionMask.AdminRoot, mode: PermissionCheckMode.None);
+      var reissued = auth.IssueToken(jwtPrincipal!);
+
+      await Assert.That(allowCheck.IsAllowed).IsTrue();
+      await Assert.That(noneCheck.IsAllowed).IsFalse();
+      await Assert.That(syncNoneCheck.IsAllowed).IsFalse();
+      await Assert.That(string.IsNullOrEmpty(reissued)).IsFalse();
+   }
+
+   [Test]
+   public async Task PipelinesRevocationBridgeRetainsRevocationsAcrossClockSkewWindow()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 8, 1, 12, 0, 0, TimeSpan.Zero));
+      using var sym = InMemorySymmetricTokenKeyProvider.CreateRandom(32, "rev-skew", clock);
+      var innerStore = new InMemoryTokenRevocationStore(clock);
+      var bridge = new PipelinesRevocationBridge(innerStore);
+      var jwt = new JwtTokenService(sym, revocationProvider: bridge, timeProvider: clock);
+      var paseto = new PasetoTokenService(sym, revocationProvider: bridge, timeProvider: clock);
+
+      var jwtTok = jwt.Issue(new JwtIssueRequest
+      {
+         Subject = "user:1",
+         TokenId = "jti-skew-1",
+         Lifetime = TimeSpan.FromMinutes(1)
+      }).Success!;
+
+      var pasetoTok = paseto.Issue(new PasetoIssueRequest
+      {
+         Version = PasetoVersion.V4,
+         Purpose = PasetoPurpose.Local,
+         Subject = "user:1",
+         TokenId = "jti-skew-2",
+         Lifetime = TimeSpan.FromSeconds(60.5)
+      }).Success!;
+
+      bridge.Revoke("jti-skew-1", clock.GetUtcNow().AddMinutes(1));
+      await bridge.RevokeAndBroadcastAsync("jti-skew-2", clock.GetUtcNow().AddSeconds(60.5));
+
+      clock.Advance(TimeSpan.FromSeconds(75));
+
+      var jwtRes = jwt.Validate(jwtTok.AsSpan(), new JwtValidationOptions { AllowedAlgorithms = [JwtAlgorithm.HS256] });
+      var pasetoRes = paseto.Validate(pasetoTok.AsSpan());
+
+      await Assert.That(jwtRes.Failed).IsTrue();
+      await Assert.That(jwtRes.Error.Code).IsEqualTo(TokenErrorCode.Revoked);
+      await Assert.That(pasetoRes.Failed).IsTrue();
+      await Assert.That(pasetoRes.Error.Code).IsEqualTo(TokenErrorCode.Revoked);
+   }
+
+   [Test]
+   public async Task AspNetCoreUnresolvedTargetTenantFailsClosedAndMalformedTenantAuditsConsistently()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 8, 1, 12, 0, 0, TimeSpan.Zero));
+      var observer = new CapturingTokensPermissionAuditObserver();
+      using var symTemplate = InMemorySymmetricTokenKeyProvider.CreateRandom(32, "tid-fc", clock);
+
+      var builder = WebApplication.CreateSlimBuilder();
+      builder.Logging.ClearProviders();
+      builder.WebHost.UseUrls("http://127.0.0.1:0");
+
+      builder.Services.AddSingleton<TimeProvider>(clock);
+      builder.Services.AddSingleton<IPermissionAuditObserver>(observer);
+      builder.Services.AddBeskarTokens(symTemplate);
+      builder.Services.AddBeskarPermissionSet<TestApiPermissionMask, TestApiPermissionCatalog>();
+
+      await using var app = builder.Build();
+      app.UseBeskarTokens();
+
+      app.MapGet("/tenant-data", static () => Results.Text("secret"))
+         .RequirePermissions(
+            TestApiPermissionMask.OrdersRead,
+            targetTenantResolver: static ctx => ctx.Request.Headers["X-Tenant-Id"].FirstOrDefault());
+
+      app.MapGet("/open-data", static () => Results.Text("ok"))
+         .RequirePermissions(TestApiPermissionMask.OrdersRead);
+
+      await app.StartAsync();
+
+      try
+      {
+         using var client = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
+         var jwt = app.Services.GetRequiredService<IJwtTokenService>();
+
+         var validJwt = jwt.Issue(new JwtIssueRequest
+         {
+            Subject = "user:tenant",
+            TenantId = "acme",
+            PermissionMask = TestApiPermissionMask.OrdersRead.ToCompactString(),
+            Lifetime = TimeSpan.FromMinutes(10)
+         }).Success!;
+
+         using (var missingHeaderReq = new HttpRequestMessage(HttpMethod.Get, "/tenant-data"))
+         {
+            missingHeaderReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", validJwt);
+            var resp = await client.SendAsync(missingHeaderReq);
+            await Assert.That(resp.StatusCode).IsEqualTo(HttpStatusCode.Forbidden);
+         }
+
+         using (var emptyHeaderReq = new HttpRequestMessage(HttpMethod.Get, "/tenant-data"))
+         {
+            emptyHeaderReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", validJwt);
+            emptyHeaderReq.Headers.Add("X-Tenant-Id", string.Empty);
+            var resp = await client.SendAsync(emptyHeaderReq);
+            await Assert.That(resp.StatusCode).IsEqualTo(HttpStatusCode.Forbidden);
+         }
+
+         using (var matchingHeaderReq = new HttpRequestMessage(HttpMethod.Get, "/tenant-data"))
+         {
+            matchingHeaderReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", validJwt);
+            matchingHeaderReq.Headers.Add("X-Tenant-Id", "acme");
+            var resp = await client.SendAsync(matchingHeaderReq);
+            await Assert.That(resp.StatusCode).IsEqualTo(HttpStatusCode.OK);
+         }
+
+         var malformedTenantJwt = jwt.Issue(new JwtIssueRequest
+         {
+            Subject = "user:bad-tid",
+            TenantId = "bad\ttenant",
+            PermissionMask = TestApiPermissionMask.OrdersRead.ToCompactString(),
+            Lifetime = TimeSpan.FromMinutes(10)
+         }).Success!;
+
+         using (var badTidReq = new HttpRequestMessage(HttpMethod.Get, "/open-data"))
+         {
+            badTidReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", malformedTenantJwt);
+            var resp = await client.SendAsync(badTidReq);
+            await Assert.That(resp.StatusCode).IsEqualTo(HttpStatusCode.Forbidden);
+         }
+
+         var auditEvents = observer.Snapshot();
+         await Assert.That(auditEvents.Any(static e => e.SubjectId == "user:bad-tid" && e.DenyReason == PermissionDenyReason.TenantMismatch)).IsTrue();
+         await Assert.That(auditEvents.Count(static e => e.SubjectId == "user:tenant" && e.DenyReason == PermissionDenyReason.TenantMismatch)).IsEqualTo(2);
+
+         var evaluator = app.Services.GetRequiredService<IScopedPermissionEvaluator<TestApiPermissionMask>>();
+         var auth = new CompositePipelineTokenAuthenticator(jwt, timeProvider: clock);
+         await Assert.That(auth.TryAuthenticate(malformedTenantJwt.AsSpan(), out var badPrincipal)).IsTrue();
+
+         var pipeEval = await evaluator.EvaluateAsync(badPrincipal!, TestApiPermissionMask.OrdersRead);
+         await Assert.That(pipeEval.IsAllowed).IsFalse();
+         await Assert.That(pipeEval.DenyReason).IsEqualTo(PermissionDenyReason.TenantMismatch);
       }
       finally
       {

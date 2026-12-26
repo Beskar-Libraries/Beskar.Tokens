@@ -1,4 +1,5 @@
 using Beskar.Memory.Results;
+using Beskar.Tokens.Contracts.Enums;
 using Beskar.Tokens.Contracts.Interfaces;
 using Beskar.Tokens.Contracts.Models;
 using Beskar.Tokens.Stores;
@@ -34,6 +35,23 @@ public sealed class FailingUpdateApiKeyStore : IApiKeyStore
       }
 
       return _inner.UpdateAsync(record, ct);
+   }
+
+   public ValueTask<VoidResult<TokenError>> TryTransitionStatusAsync(
+      string publicId,
+      ApiKeyStatus expectedStatus,
+      ApiKeyStatus newStatus,
+      DateTimeOffset? newExpiresAtUtc,
+      DateTimeOffset? revokedAtUtc,
+      CancellationToken ct = default)
+   {
+      if (FailNextUpdate)
+      {
+         FailNextUpdate = false;
+         return ValueTask.FromResult(new VoidResult<TokenError>(_updateError));
+      }
+
+      return _inner.TryTransitionStatusAsync(publicId, expectedStatus, newStatus, newExpiresAtUtc, revokedAtUtc, ct);
    }
 
    public ValueTask<bool> TouchLastUsedAsync(string publicId, DateTimeOffset lastUsedAtUtc, CancellationToken ct = default)

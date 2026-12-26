@@ -1,14 +1,20 @@
+using System.Buffers.Text;
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Beskar.Tokens.ActionTokens;
 using Beskar.Tokens.Contracts.Enums;
+using Beskar.Tokens.Contracts.Interfaces;
 using Beskar.Tokens.Contracts.Models;
+using Beskar.Tokens.Crypto;
+using Beskar.Tokens.DependencyInjection;
 using Beskar.Tokens.Jwt;
 using Beskar.Tokens.Paseto;
 using Beskar.Tokens.Passwords;
 using Beskar.Tokens.Stores;
 using Beskar.Tokens.Tests.Fixtures;
+using Microsoft.Extensions.DependencyInjection;
 using TUnit.Assertions;
 using TUnit.Assertions.Extensions;
 using TUnit.Core;
@@ -551,5 +557,194 @@ public sealed class KeyLifecycleAndCryptoHardeningTests
       var exportLegacyPep = pepper.TryExportPepper("pep_legacy".AsSpan(), new byte[32], out var pepWritten);
       await Assert.That(exportLegacyPep.Failed).IsFalse();
       await Assert.That(pepWritten).IsEqualTo(32);
+   }
+
+   [Test]
+   public async Task JwtAndPasetoRejectWhitespaceOrControlCharacterTokenIdsAndRespectJwksAlgorithmPinning()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+      var symKey = RandomNumberGenerator.GetBytes(32);
+      using var sym = new InMemorySymmetricTokenKeyProvider("k1", symKey, clock);
+      var jwt = new JwtTokenService(sym, timeProvider: clock);
+      var paseto = new PasetoTokenService(sym, timeProvider: clock);
+
+      var nowUnix = clock.GetUtcNow().ToUnixTimeSeconds();
+      var expUnix = clock.GetUtcNow().AddMinutes(10).ToUnixTimeSeconds();
+      var headerB64 = Base64Url.EncodeToString(Encoding.UTF8.GetBytes("{\"alg\":\"HS256\",\"kid\":\"k1\"}"));
+      var payloadB64 = Base64Url.EncodeToString(Encoding.UTF8.GetBytes($"{{\"sub\":\"u1\",\"jti\":\"\\r\\n\",\"iat\":{nowUnix},\"exp\":{expUnix}}}"));
+      var signingInput = Encoding.ASCII.GetBytes($"{headerB64}.{payloadB64}");
+      var sig = HMACSHA256.HashData(symKey, signingInput);
+      var forgedJwt = $"{headerB64}.{payloadB64}.{Base64Url.EncodeToString(sig)}";
+
+      var jwtVal = jwt.Validate(forgedJwt.AsSpan(), new JwtValidationOptions { AllowedAlgorithms = [JwtAlgorithm.HS256] });
+      await Assert.That(jwtVal.Failed).IsTrue();
+      await Assert.That(jwtVal.Error.Code).IsEqualTo(TokenErrorCode.InvalidPayload);
+
+      var expIso = clock.GetUtcNow().AddMinutes(10).ToString("O", CultureInfo.InvariantCulture);
+      var pasetoPayload = Encoding.UTF8.GetBytes($"{{\"sub\":\"u1\",\"jti\":\"   \",\"exp\":\"{expIso}\"}}");
+      var forgedPaseto = PasetoTokenService.EncryptV4LocalRaw(symKey, RandomNumberGenerator.GetBytes(32), pasetoPayload, default, default);
+
+      var pasetoVal = paseto.Validate(forgedPaseto.AsSpan());
+      await Assert.That(pasetoVal.Failed).IsTrue();
+      await Assert.That(pasetoVal.Error.Code).IsEqualTo(TokenErrorCode.InvalidPayload);
+
+      using var issuerAsym = new InMemoryAsymmetricTokenKeyProvider(clock);
+      issuerAsym.GenerateKey("ed-oidc", AsymmetricKeyAlgorithm.Ed25519, makeActive: true);
+      issuerAsym.GenerateKey("p384-oidc", AsymmetricKeyAlgorithm.EcdsaP384, makeActive: true);
+
+      var issuerJwt = new JwtTokenService(asymmetricKeyProvider: issuerAsym, timeProvider: clock);
+      var issuerPaseto = new PasetoTokenService(asymmetricKeyProvider: issuerAsym, timeProvider: clock);
+      var jwks = issuerJwt.ExportJwksJson();
+
+      using var verifierAsym = new InMemoryAsymmetricTokenKeyProvider(clock);
+      verifierAsym.ImportJwksJson(jwks);
+      var verifierPaseto = new PasetoTokenService(asymmetricKeyProvider: verifierAsym, timeProvider: clock);
+
+      var v4Tok = issuerPaseto.Issue(new PasetoIssueRequest
+      {
+         Version = PasetoVersion.V4,
+         Purpose = PasetoPurpose.Public,
+         Subject = "u1",
+         KeyId = "ed-oidc",
+         Lifetime = TimeSpan.FromMinutes(10)
+      }).Success!;
+
+      var v3Tok = issuerPaseto.Issue(new PasetoIssueRequest
+      {
+         Version = PasetoVersion.V3,
+         Purpose = PasetoPurpose.Public,
+         Subject = "u1",
+         KeyId = "p384-oidc",
+         Lifetime = TimeSpan.FromMinutes(10)
+      }).Success!;
+
+      var v4Val = verifierPaseto.Validate(v4Tok.AsSpan());
+      var v3Val = verifierPaseto.Validate(v3Tok.AsSpan());
+
+      await Assert.That(v4Val.Failed).IsTrue();
+      await Assert.That(v4Val.Error.Code).IsEqualTo(TokenErrorCode.KeyPurposeMismatch);
+      await Assert.That(v3Val.Failed).IsTrue();
+      await Assert.That(v3Val.Error.Code).IsEqualTo(TokenErrorCode.KeyPurposeMismatch);
+   }
+
+   [Test]
+   public async Task AddBeskarTokensSnapshotsCallerTemplatesEagerlyAndHonorsCustomRevocationSkewGrace()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+      var services = new ServiceCollection();
+      services.AddSingleton<TimeProvider>(clock);
+
+      using (var symTemplate = InMemorySymmetricTokenKeyProvider.CreateRandom(32, "snap", clock))
+      using (var pepperTemplate = InMemoryPasswordPepperProvider.CreateRandom(32, "pep"))
+      {
+         services.AddBeskarTokens(
+            symmetricKeyTemplate: symTemplate,
+            passwordPepperTemplate: pepperTemplate,
+            passwordHasherOptions: PasswordHasherOptions.Testing,
+            revocationClockSkewGrace: TimeSpan.FromMinutes(2));
+      }
+
+      await using var provider = services.BuildServiceProvider();
+      var jwt = provider.GetRequiredService<IJwtTokenService>();
+      var revocations = provider.GetRequiredService<ITokenRevocationProvider>();
+      var hasher = provider.GetRequiredService<IPasswordHasher>();
+
+      var token = jwt.Issue(new JwtIssueRequest
+      {
+         Subject = "user-snap",
+         TokenId = "snap-jti-1",
+         Lifetime = TimeSpan.FromMinutes(1)
+      }).Success!;
+
+      revocations.Revoke("snap-jti-1", clock.GetUtcNow().AddMinutes(1));
+      clock.Advance(TimeSpan.FromSeconds(100));
+
+      var validated = jwt.Validate(token.AsSpan(), new JwtValidationOptions
+      {
+         AllowedAlgorithms = [JwtAlgorithm.HS256],
+         ClockSkew = TimeSpan.FromMinutes(2)
+      });
+
+      var hash = hasher.HashPassword("S3cur3!Pass".AsSpan()).Success!;
+      var verified = hasher.VerifyPassword("S3cur3!Pass".AsSpan(), hash.AsSpan());
+
+      await Assert.That(validated.Failed).IsTrue();
+      await Assert.That(validated.Error.Code).IsEqualTo(TokenErrorCode.Revoked);
+      await Assert.That(verified.IsValid).IsTrue();
+   }
+
+   [Test]
+   public async Task CustomClaimsPreserveUlongAndDecimalPrecisionAndRfc3339TruncatesSubTickDigitsWithoutRounding()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+      var symKey = RandomNumberGenerator.GetBytes(32);
+      using var sym = new InMemorySymmetricTokenKeyProvider("prec", symKey, clock);
+      var auditSink = new CapturingTokenAuditSink();
+      var jwt = new JwtTokenService(sym, auditSink: auditSink, timeProvider: clock);
+      var paseto = new PasetoTokenService(sym, auditSink: auditSink, timeProvider: clock);
+
+      var t1 = jwt.Issue(new JwtIssueRequest
+      {
+         Subject = "u1",
+         Lifetime = TimeSpan.FromMinutes(10),
+         CustomClaims =
+         [
+            new TokenClaim("account_id", "9223372036854775808", TokenClaimValueKind.Number),
+            new TokenClaim("amount", "12345678901234567.89", TokenClaimValueKind.Number)
+         ]
+      }).Success!;
+
+      var t2 = jwt.Issue(new JwtIssueRequest
+      {
+         Subject = "u1",
+         Lifetime = TimeSpan.FromMinutes(10),
+         CustomClaims =
+         [
+            new TokenClaim("account_id", "9223372036854775809", TokenClaimValueKind.Number)
+         ]
+      }).Success!;
+
+      var v1 = jwt.Validate(t1.AsSpan(), new JwtValidationOptions { AllowedAlgorithms = [JwtAlgorithm.HS256] }).Success!;
+      var v2 = jwt.Validate(t2.AsSpan(), new JwtValidationOptions { AllowedAlgorithms = [JwtAlgorithm.HS256] }).Success!;
+
+      await Assert.That(v1.CustomClaims.Single(static c => c.Name == "account_id").Value).IsEqualTo("9223372036854775808");
+      await Assert.That(v2.CustomClaims.Single(static c => c.Name == "account_id").Value).IsEqualTo("9223372036854775809");
+      await Assert.That(v1.CustomClaims.Single(static c => c.Name == "amount").Value).IsEqualTo("12345678901234567.89");
+
+      var expTruncPayload = Encoding.UTF8.GetBytes("{\"sub\":\"u1\",\"exp\":\"2026-12-26T12:00:00.99999995Z\"}");
+      var expTruncToken = PasetoTokenService.EncryptV4LocalRaw(symKey, RandomNumberGenerator.GetBytes(32), expTruncPayload, default, default);
+      var expTruncVal = paseto.Validate(expTruncToken.AsSpan(), new PasetoValidationOptions { ClockSkew = TimeSpan.Zero });
+      await Assert.That(expTruncVal.Failed).IsFalse();
+      await Assert.That(expTruncVal.Success!.ExpiresAtUtc).IsEqualTo(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero).AddTicks(9_999_999));
+
+      var highOffsetPayload = Encoding.UTF8.GetBytes("{\"sub\":\"u1\",\"exp\":\"9999-12-31T23:59:59.99999999+05:00\"}");
+      var highOffsetToken = PasetoTokenService.EncryptV4LocalRaw(symKey, RandomNumberGenerator.GetBytes(32), highOffsetPayload, default, default);
+      var highOffsetVal = paseto.Validate(highOffsetToken.AsSpan());
+      await Assert.That(highOffsetVal.Failed).IsFalse();
+      await Assert.That(highOffsetVal.Success!.ExpiresAtUtc).IsEqualTo(new DateTimeOffset(9999, 12, 31, 18, 59, 59, TimeSpan.Zero).AddTicks(9_999_999));
+
+      var badJwtType = jwt.Issue(new JwtIssueRequest { Subject = "u1", Type = new string('x', 129), Lifetime = TimeSpan.FromMinutes(5) });
+      await Assert.That(badJwtType.Failed).IsTrue();
+      await Assert.That(badJwtType.Error.Code).IsEqualTo(TokenErrorCode.InvalidArgument);
+
+      var actionSvc = new ActionTokenService(sym, new InMemoryOneTimeTokenConsumptionStore(clock), timeProvider: clock);
+      var badActionId = actionSvc.Issue(new ActionTokenRequest
+      {
+         Purpose = ActionTokenPurpose.EmailVerification,
+         SubjectId = "u1",
+         TokenId = "bad\r\nid",
+         Lifetime = TimeSpan.FromMinutes(5)
+      });
+      await Assert.That(badActionId.Failed).IsTrue();
+      await Assert.That(badActionId.Error.Code).IsEqualTo(TokenErrorCode.InvalidArgument);
+
+      var badV3Split = paseto.Validate("v3.public.".AsSpan());
+      await Assert.That(badV3Split.Failed).IsTrue();
+      await Assert.That(auditSink.Snapshot().Last().Format).IsEqualTo(TokenFormat.PasetoV3Public);
+
+      using var writer = new ZeroingPooledBufferWriter(64);
+      writer.GetSpan(16);
+      writer.Advance(8);
+      await Assert.That(() => writer.Advance(int.MaxValue)).Throws<ArgumentOutOfRangeException>();
    }
 }

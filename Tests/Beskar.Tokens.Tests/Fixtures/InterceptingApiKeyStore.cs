@@ -1,4 +1,5 @@
 using Beskar.Memory.Results;
+using Beskar.Tokens.Contracts.Enums;
 using Beskar.Tokens.Contracts.Interfaces;
 using Beskar.Tokens.Contracts.Models;
 using Beskar.Tokens.Stores;
@@ -35,6 +36,47 @@ public sealed class InterceptingApiKeyStore : IApiKeyStore
 
    public ValueTask<VoidResult<TokenError>> UpdateAsync(ApiKeyRecord record, CancellationToken ct = default)
       => UpdateCoreAsync(record, ct);
+
+   public ValueTask<VoidResult<TokenError>> TryTransitionStatusAsync(
+      string publicId,
+      ApiKeyStatus expectedStatus,
+      ApiKeyStatus newStatus,
+      DateTimeOffset? newExpiresAtUtc,
+      DateTimeOffset? revokedAtUtc,
+      CancellationToken ct = default)
+      => TryTransitionStatusCoreAsync(publicId, expectedStatus, newStatus, newExpiresAtUtc, revokedAtUtc, ct);
+
+   private async ValueTask<VoidResult<TokenError>> TryTransitionStatusCoreAsync(
+      string publicId,
+      ApiKeyStatus expectedStatus,
+      ApiKeyStatus newStatus,
+      DateTimeOffset? newExpiresAtUtc,
+      DateTimeOffset? revokedAtUtc,
+      CancellationToken ct)
+   {
+      if (OnBeforeUpdateAsync is not null)
+      {
+         var existing = await _inner.FindByPublicIdAsync(publicId, ct).ConfigureAwait(false);
+
+         if (existing is not null)
+         {
+            var projected = existing with
+            {
+               Status = newStatus,
+               ExpiresAtUtc = newExpiresAtUtc,
+               RevokedAtUtc = revokedAtUtc ?? existing.RevokedAtUtc
+            };
+            var intercept = await OnBeforeUpdateAsync(projected).ConfigureAwait(false);
+
+            if (intercept.HasValue)
+            {
+               return intercept.Value;
+            }
+         }
+      }
+
+      return await _inner.TryTransitionStatusAsync(publicId, expectedStatus, newStatus, newExpiresAtUtc, revokedAtUtc, ct).ConfigureAwait(false);
+   }
 
    private async ValueTask<VoidResult<TokenError>> UpdateCoreAsync(ApiKeyRecord record, CancellationToken ct)
    {

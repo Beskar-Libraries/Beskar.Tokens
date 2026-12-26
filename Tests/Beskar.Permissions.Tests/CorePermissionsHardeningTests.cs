@@ -1,5 +1,6 @@
 using System.Globalization;
 using Beskar.Permissions.Contracts.Enums;
+using Beskar.Permissions.Contracts.Interfaces;
 using Beskar.Permissions.Contracts.Models;
 using Beskar.Permissions.Contracts.Primitives;
 using Beskar.Permissions.Tests.Fixtures;
@@ -675,5 +676,123 @@ public sealed class CorePermissionsHardeningTests
       await Assert.That(await store.GetActiveElevationAsync("u:hot-1", "tenant-hot")).IsNull();
       await Assert.That(await store.GetActiveElevationAsync("u:hot-3", "tenant-hot")).IsNotNull();
       await Assert.That(await store.GetActiveElevationAsync("u:hot-4", "tenant-hot")).IsNotNull();
+   }
+
+   [Test]
+   public async Task ResolveRolesAppliesExplicitDeniesAcrossCombinedRolesAndGeneratedMasksRejectUndefinedBits()
+   {
+      var roleStore = new InMemoryRolePermissionStore<SmallAppPermissionMask>(SmallAppPermissionCatalog.Instance);
+      roleStore.SetRole(
+         "NoDeleteRestriction",
+         SmallAppPermissionMask.OrdersRead,
+         tenantId: "tenant-a",
+         explicitDenyMask: SmallAppPermissionMask.OrdersDelete);
+
+      var resolved = roleStore.ResolveRoles(["Admin", "NoDeleteRestriction"], tenantId: "tenant-a");
+      await Assert.That(resolved.HasAll(SmallAppPermissionMask.OrdersDelete)).IsFalse();
+      await Assert.That(resolved.HasAll(SmallAppPermissionMask.OrdersRead)).IsTrue();
+
+      await Assert.That(() => SmallAppPermissionMask.Empty.WithBit(50)).Throws<ArgumentOutOfRangeException>();
+      await Assert.That(() => new SmallAppPermissionMask(1UL << 50, 0UL)).Throws<ArgumentOutOfRangeException>();
+      await Assert.That(() => SmallAppPermissionMask.FromUnderlyingMask(PermissionMask128.AllBits)).Throws<ArgumentOutOfRangeException>();
+      await Assert.That(() => SmallAppPermissionMask.FromFlags128(PermissionMask128.AllBits.ToFlags128())).Throws<ArgumentOutOfRangeException>();
+   }
+
+   [Test]
+   public async Task ScopedPermissionEvaluatorHandlesDefaultResolvedSubjectMembershipsSafely()
+   {
+      var clock = new PermissionsTestClock(new DateTimeOffset(2026, 8, 1, 12, 0, 0, TimeSpan.Zero));
+      var roleStore = new InMemoryRolePermissionStore<DomainProjectPermissionMask>(DomainProjectPermissionCatalog.Instance);
+      var engine = new PermissionPolicyEngine<DomainProjectPermissionMask>(DomainProjectPermissionCatalog.Instance, clock);
+      var evaluator = new ScopedPermissionEvaluator<DomainProjectPermissionMask>(
+         engine,
+         roleStore,
+         new DefaultStructMembershipStore());
+
+      var result = await evaluator.EvaluateAsync(new ScopedPermissionEvaluationRequest<DomainProjectPermissionMask>
+      {
+         IsAuthenticated = true,
+         SubjectId = "svc:worker",
+         TenantId = "acme",
+         TokenScopes = ["proj:read"],
+         TreatTokenScopesAsGrants = true,
+         AttenuateByTokenScopes = true,
+         RequiredMask = DomainProjectPermissionMask.Read
+      });
+
+      await Assert.That(result.IsAllowed).IsTrue();
+   }
+
+   [Test]
+   public async Task PolicyEngineRejectsInvertedMfaElevationWindowAndInMemoryDeleteGroupReportsImplicitRemoval()
+   {
+      var clock = new PermissionsTestClock(new DateTimeOffset(2026, 8, 1, 12, 0, 0, TimeSpan.Zero));
+      var now = clock.GetUtcNow();
+      var engine = new PermissionPolicyEngine<SmallAppPermissionMask>(SmallAppPermissionCatalog.Instance, clock);
+
+      var invertedReq = new PermissionEvaluationRequest<SmallAppPermissionMask>
+      {
+         IsAuthenticated = true,
+         SubjectId = "u1",
+         GrantedMask = SmallAppPermissionMask.OrdersDelete,
+         RequiredMask = SmallAppPermissionMask.OrdersDelete,
+         RequireMfa = true,
+         MfaVerifiedAtUtc = now.AddSeconds(30),
+         MfaElevationExpiresAtUtc = now.AddSeconds(10)
+      };
+
+      var invertedRes = engine.Evaluate(in invertedReq);
+      await Assert.That(invertedRes.IsAllowed).IsFalse();
+      await Assert.That(invertedRes.DenyReason).IsEqualTo(PermissionDenyReason.MfaExpired);
+
+      var memberships = new InMemoryPermissionMembershipStore(clock);
+      await memberships.AddMemberToGroupAsync("implicit-ops", "u1", "acme");
+      await memberships.AssignRoleToGroupAsync("implicit-ops", "Admin", "acme");
+
+      var deleted = await memberships.DeleteGroupAsync("implicit-ops", "acme");
+      var resolved = await memberships.ResolveMembershipsAsync("u1", "acme");
+
+      await Assert.That(deleted).IsTrue();
+      await Assert.That(resolved.GroupIds.Length).IsEqualTo(0);
+      await Assert.That(resolved.RoleNames.Length).IsEqualTo(0);
+   }
+
+   private sealed class DefaultStructMembershipStore : IPermissionMembershipStore
+   {
+      public ValueTask UpsertGroupAsync(string groupId, string displayName, string? tenantId = null, PermissionScope scope = default, string? parentGroupId = null, CancellationToken ct = default)
+         => ValueTask.CompletedTask;
+
+      public ValueTask<bool> DeleteGroupAsync(string groupId, string? tenantId = null, CancellationToken ct = default)
+         => ValueTask.FromResult(false);
+
+      public ValueTask<PermissionGroupInfo?> GetGroupAsync(string groupId, string? tenantId = null, CancellationToken ct = default)
+         => ValueTask.FromResult<PermissionGroupInfo?>(null);
+
+      public ValueTask<IReadOnlyList<PermissionGroupInfo>> ListGroupsAsync(string? tenantId = null, PermissionScope? scope = null, CancellationToken ct = default)
+         => ValueTask.FromResult<IReadOnlyList<PermissionGroupInfo>>([]);
+
+      public ValueTask AddMemberToGroupAsync(string groupId, string subjectId, string? tenantId = null, DateTimeOffset? expiresAtUtc = null, CancellationToken ct = default)
+         => ValueTask.CompletedTask;
+
+      public ValueTask<bool> RemoveMemberFromGroupAsync(string groupId, string subjectId, string? tenantId = null, CancellationToken ct = default)
+         => ValueTask.FromResult(false);
+
+      public ValueTask<IReadOnlyList<string>> ListGroupMembersAsync(string groupId, string? tenantId = null, CancellationToken ct = default)
+         => ValueTask.FromResult<IReadOnlyList<string>>([]);
+
+      public ValueTask AssignRoleToSubjectAsync(string subjectId, string roleName, string? tenantId = null, PermissionScope scope = default, DateTimeOffset? expiresAtUtc = null, CancellationToken ct = default)
+         => ValueTask.CompletedTask;
+
+      public ValueTask<bool> RevokeRoleFromSubjectAsync(string subjectId, string roleName, string? tenantId = null, PermissionScope scope = default, CancellationToken ct = default)
+         => ValueTask.FromResult(false);
+
+      public ValueTask AssignRoleToGroupAsync(string groupId, string roleName, string? tenantId = null, PermissionScope scope = default, DateTimeOffset? expiresAtUtc = null, CancellationToken ct = default)
+         => ValueTask.CompletedTask;
+
+      public ValueTask<bool> RevokeRoleFromGroupAsync(string groupId, string roleName, string? tenantId = null, PermissionScope scope = default, CancellationToken ct = default)
+         => ValueTask.FromResult(false);
+
+      public ValueTask<ResolvedSubjectMemberships> ResolveMembershipsAsync(string subjectId, string? tenantId = null, ReadOnlyMemory<PermissionScope> scopeHierarchy = default, CancellationToken ct = default)
+         => ValueTask.FromResult(default(ResolvedSubjectMemberships));
    }
 }

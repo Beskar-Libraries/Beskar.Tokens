@@ -9,6 +9,7 @@ using Beskar.Permissions.EntityFrameworkCore.Stores;
 using Beskar.Permissions.EntityFrameworkCore.Tests.Fixtures;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using TUnit.Assertions;
 using TUnit.Assertions.Extensions;
@@ -1010,6 +1011,327 @@ public sealed class EfCorePermissionsHardeningTests
       var resolvedMemberships = await memberships.ResolveMembershipsAsync("user:many", "acme");
       await Assert.That(resolvedMemberships.GroupIds.Length).IsEqualTo(1051);
       await Assert.That(resolvedMemberships.RoleNames.Contains("s")).IsTrue();
+   }
+
+   [Test]
+   public async Task EfCoreStoresRejectUnpairedSurrogatesAndIsolateReplacementCharacterEntities()
+   {
+      await using var db = await SqliteTestDatabase<BeskarPermissionsDbContext>.CreateAsync(static o => new BeskarPermissionsDbContext(o));
+      var clock = new EfTestClock(new DateTimeOffset(2026, 9, 1, 12, 0, 0, TimeSpan.Zero));
+      using var roleStore = new EfCoreRolePermissionStore<EfProjectPermissionMask, BeskarPermissionsDbContext>(
+         db.Factory,
+         EfProjectPermissionCatalog.Instance,
+         "Project",
+         clock);
+      using var memberships = new EfCorePermissionMembershipStore<BeskarPermissionsDbContext>(db.Factory, clock);
+      var overrides = new EfCoreSubjectPermissionOverrideStore<EfProjectPermissionMask, BeskarPermissionsDbContext>(
+         db.Factory,
+         "Project",
+         clock);
+      var elevations = new EfCoreMfaElevationStore<BeskarPermissionsDbContext>(db.Factory, clock);
+
+      await overrides.SetSubjectOverrideAsync("\uFFFD", EfProjectPermissionMask.Read, EfProjectPermissionMask.Delete, "acme");
+      await memberships.UpsertGroupAsync("\uFFFD", "Alpha Group", "acme", PermissionScope.Project("alpha"));
+      await memberships.AddMemberToGroupAsync("\uFFFD", "user:bob", "acme");
+      await memberships.AssignRoleToGroupAsync("\uFFFD", "Owner", "acme");
+      await roleStore.SetRoleAsync("Admin", EfProjectPermissionMask.Read, "\uFFFD");
+      await elevations.GrantElevationAsync("alice", TimeSpan.FromMinutes(1), "acme", "\uFFFD");
+
+      var keyHashThrew = false;
+
+      try
+      {
+         _ = PermissionEntityKeyHash.ForOverride("Project", "acme", 0, "\uD800", string.Empty);
+      }
+      catch (ArgumentException)
+      {
+         keyHashThrew = true;
+      }
+
+      var scopeThrew = false;
+
+      try
+      {
+         _ = PermissionScope.Project("\uD800");
+      }
+      catch (ArgumentException)
+      {
+         scopeThrew = true;
+      }
+
+      var overrideWriteThrew = false;
+
+      try
+      {
+         await overrides.SetSubjectOverrideAsync("\uD800", EfProjectPermissionMask.All, EfProjectPermissionMask.Empty, "acme");
+      }
+      catch (ArgumentException)
+      {
+         overrideWriteThrew = true;
+      }
+
+      var roleWriteThrew = false;
+
+      try
+      {
+         await roleStore.SetRoleAsync("Admin", EfProjectPermissionMask.All, "\uD800");
+      }
+      catch (ArgumentException)
+      {
+         roleWriteThrew = true;
+      }
+
+      var elevationWriteThrew = false;
+
+      try
+      {
+         await elevations.GrantElevationAsync("alice", TimeSpan.FromMinutes(60), "acme", "\uD800");
+      }
+      catch (ArgumentException)
+      {
+         elevationWriteThrew = true;
+      }
+
+      var deletedBadGroup = await memberships.DeleteGroupAsync("\uD800", "acme");
+      var resolvedOverrides = await overrides.ResolveOverridesAsync("\uFFFD", default, "acme");
+      var betaMemberships = await memberships.ResolveMembershipsAsync("user:bob", "acme", PermissionScope.Chain(PermissionScope.Project("beta")));
+      await roleStore.RefreshAsync();
+      var resolvedAdmin = roleStore.ResolveRoles(["Admin"], "\uFFFD");
+      var activeElevation = await elevations.GetActiveElevationAsync("alice", "acme", "\uFFFD");
+
+      await Assert.That(keyHashThrew).IsTrue();
+      await Assert.That(scopeThrew).IsTrue();
+      await Assert.That(PermissionScope.TryParse("project:\uD800".AsSpan(), out _)).IsFalse();
+      await Assert.That(overrideWriteThrew).IsTrue();
+      await Assert.That(roleWriteThrew).IsTrue();
+      await Assert.That(elevationWriteThrew).IsTrue();
+      await Assert.That(deletedBadGroup).IsFalse();
+      await Assert.That(resolvedOverrides.AdditionalGrants).IsEqualTo(EfProjectPermissionMask.Read);
+      await Assert.That(resolvedOverrides.ExplicitDenies).IsEqualTo(EfProjectPermissionMask.Delete);
+      await Assert.That(betaMemberships.RoleNames.Length).IsEqualTo(0);
+      await Assert.That(resolvedAdmin).IsEqualTo(EfProjectPermissionMask.Read);
+      await Assert.That(activeElevation).IsNotNull();
+      await Assert.That(activeElevation!.ExpiresAtUtc).IsEqualTo(clock.GetUtcNow().AddMinutes(1));
+   }
+
+   [Test]
+   public async Task ColdEfCoreRoleStoreCanRepairOrRemoveCorruptedPersistedRoleRows()
+   {
+      await using var db = await SqliteTestDatabase<BeskarPermissionsDbContext>.CreateAsync(static o => new BeskarPermissionsDbContext(o));
+      var clock = new EfTestClock(new DateTimeOffset(2026, 9, 1, 12, 0, 0, TimeSpan.Zero));
+
+      await using (var rawDb = db.CreateDbContext())
+      {
+         rawDb.PermissionRoles.Add(new PermissionRoleEntity
+         {
+            KeyHash = PermissionEntityKeyHash.ForRole("Project", "tenantA", "CORRUPT"),
+            PermissionSet = "Project",
+            TenantId = "tenantA",
+            RoleName = "Corrupt",
+            NormalizedRoleName = "CORRUPT",
+            AllowMaskCompact = "m1.AQQA",
+            DenyMaskCompact = string.Empty,
+            UpdatedAtUtcTicks = clock.GetUtcNow().UtcTicks
+         });
+         await rawDb.SaveChangesAsync();
+      }
+
+      using var coldRepairStore = new EfCoreRolePermissionStore<EfProjectPermissionMask, BeskarPermissionsDbContext>(
+         db.Factory,
+         EfProjectPermissionCatalog.Instance,
+         "Project",
+         clock);
+
+      await coldRepairStore.SetRoleAsync("Corrupt", EfProjectPermissionMask.Read, "tenantA");
+      await Assert.That(coldRepairStore.ResolveRoles(["Corrupt"], "tenantA")).IsEqualTo(EfProjectPermissionMask.Read);
+
+      await using (var rawDb = db.CreateDbContext())
+      {
+         var row = await rawDb.PermissionRoles.FirstAsync();
+         row.AllowMaskCompact = "m1.AQQA";
+         await rawDb.SaveChangesAsync();
+      }
+
+      using var coldRemoveStore = new EfCoreRolePermissionStore<EfProjectPermissionMask, BeskarPermissionsDbContext>(
+         db.Factory,
+         EfProjectPermissionCatalog.Instance,
+         "Project",
+         clock);
+
+      var removed = await coldRemoveStore.RemoveRoleAsync("Corrupt", "tenantA");
+      await Assert.That(removed).IsTrue();
+      await Assert.That(coldRemoveStore.ResolveRoles(["Corrupt"], "tenantA")).IsEqualTo(EfProjectPermissionMask.Empty);
+   }
+
+   [Test]
+   public async Task NonBmpOrdinalIgnoreCaseRolesDoNotResurrectAndRevokeConsistently()
+   {
+      await using var db = await SqliteTestDatabase<BeskarPermissionsDbContext>.CreateAsync(static o => new BeskarPermissionsDbContext(o));
+      var clock = new EfTestClock(new DateTimeOffset(2026, 9, 1, 12, 0, 0, TimeSpan.Zero));
+      using var roleStore = new EfCoreRolePermissionStore<EfProjectPermissionMask, BeskarPermissionsDbContext>(
+         db.Factory,
+         EfProjectPermissionCatalog.Instance,
+         "Deseret",
+         clock);
+      using var memberships = new EfCorePermissionMembershipStore<BeskarPermissionsDbContext>(db.Factory, clock);
+
+      const string upperDeseret = "\U00010400";
+      const string lowerDeseret = "\U00010428";
+
+      await roleStore.SetRoleAsync(upperDeseret, EfProjectPermissionMask.All, "acme");
+      await roleStore.SetRoleAsync(lowerDeseret, EfProjectPermissionMask.Read, "acme");
+
+      var removedRole = await roleStore.RemoveRoleAsync(lowerDeseret, "acme");
+      await roleStore.RefreshAsync();
+
+      await Assert.That(removedRole).IsTrue();
+      await Assert.That(roleStore.ResolveRoles([upperDeseret], "acme")).IsEqualTo(EfProjectPermissionMask.Empty);
+      await Assert.That(roleStore.ResolveRoles([lowerDeseret], "acme")).IsEqualTo(EfProjectPermissionMask.Empty);
+
+      await memberships.AssignRoleToSubjectAsync("u1", upperDeseret, "acme");
+      var revokedAssignment = await memberships.RevokeRoleFromSubjectAsync("u1", lowerDeseret, "acme");
+      var resolved = await memberships.ResolveMembershipsAsync("u1", "acme");
+
+      await Assert.That(revokedAssignment).IsTrue();
+      await Assert.That(resolved.RoleNames.Length).IsEqualTo(0);
+   }
+
+   [Test]
+   public async Task DeleteGroupAndUpsertGroupSucceedUnderRetryingExecutionStrategyAndRejectWhitespaceSetNames()
+   {
+      var clock = new EfTestClock(new DateTimeOffset(2026, 9, 1, 12, 0, 0, TimeSpan.Zero));
+      var connectionString = $"DataSource=beskar_retry_{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
+      await using var anchor = new SqliteConnection(connectionString);
+      await anchor.OpenAsync();
+
+      var retryOptions = new DbContextOptionsBuilder<BeskarPermissionsDbContext>()
+         .UseSqlite(connectionString)
+         .ReplaceService<IExecutionStrategyFactory, RetryingExecutionStrategyFactory>()
+         .Options;
+
+      await using (var setupDb = new BeskarPermissionsDbContext(retryOptions))
+      {
+         await setupDb.Database.EnsureCreatedAsync();
+      }
+
+      var factory = new DelegateDbContextFactory(retryOptions);
+      using var memberships = new EfCorePermissionMembershipStore<BeskarPermissionsDbContext>(factory, clock);
+
+      await memberships.UpsertGroupAsync("team:ops", "Ops", "acme");
+      await memberships.AddMemberToGroupAsync("team:ops", "user:1", "acme");
+      await memberships.AssignRoleToGroupAsync("team:ops", "Admin", "acme");
+
+      var deleted = await memberships.DeleteGroupAsync("team:ops", "acme");
+      await Assert.That(deleted).IsTrue();
+      await Assert.That(await memberships.GetGroupAsync("team:ops", "acme")).IsNull();
+
+      var roleWhitespaceSetThrew = false;
+
+      try
+      {
+         _ = new EfCoreRolePermissionStore<EfProjectPermissionMask, BeskarPermissionsDbContext>(
+            factory,
+            EfProjectPermissionCatalog.Instance,
+            permissionSetName: "   ",
+            timeProvider: clock);
+      }
+      catch (ArgumentException)
+      {
+         roleWhitespaceSetThrew = true;
+      }
+
+      var overrideWhitespaceSetThrew = false;
+
+      try
+      {
+         _ = new EfCoreSubjectPermissionOverrideStore<EfProjectPermissionMask, BeskarPermissionsDbContext>(
+            factory,
+            permissionSetName: "   ",
+            timeProvider: clock);
+      }
+      catch (ArgumentException)
+      {
+         overrideWhitespaceSetThrew = true;
+      }
+
+      var elevations = new EfCoreMfaElevationStore<BeskarPermissionsDbContext>(factory, clock);
+      await elevations.GrantElevationAsync("user:many-scopes", TimeSpan.FromMinutes(10), "acme", "sess-1", PermissionScope.Project("p550"));
+      var manyScopes = new PermissionScope[600];
+
+      for (var i = 0; i < manyScopes.Length; i++)
+      {
+         manyScopes[i] = PermissionScope.Project($"p{i}");
+      }
+
+      var foundElevation = await elevations.GetActiveElevationAsync("user:many-scopes", "acme", "sess-1", manyScopes);
+
+      await Assert.That(roleWhitespaceSetThrew).IsTrue();
+      await Assert.That(overrideWhitespaceSetThrew).IsTrue();
+      await Assert.That(foundElevation).IsNotNull();
+      await Assert.That(foundElevation!.Scope).IsEqualTo(PermissionScope.Project("p550"));
+   }
+
+   [Test]
+   public async Task ResolveMembershipsDoesNotFailOpenWhenScopedGroupIsDeletedMidResolution()
+   {
+      var clock = new EfTestClock(new DateTimeOffset(2026, 9, 1, 12, 0, 0, TimeSpan.Zero));
+      var connectionString = $"DataSource=beskar_res_race_{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
+      await using var anchor = new SqliteConnection(connectionString);
+      await anchor.OpenAsync();
+      var plainOptions = new DbContextOptionsBuilder<BeskarPermissionsDbContext>().UseSqlite(connectionString).Options;
+
+      await using (var setupDb = new BeskarPermissionsDbContext(plainOptions))
+      {
+         await setupDb.Database.EnsureCreatedAsync();
+      }
+
+      using var plainStore = new EfCorePermissionMembershipStore<BeskarPermissionsDbContext>(
+         new DelegateDbContextFactory(plainOptions),
+         clock);
+
+      await plainStore.UpsertGroupAsync("proj-alpha:admins", "Alpha Admins", "acme", PermissionScope.Project("alpha"));
+      await plainStore.AddMemberToGroupAsync("proj-alpha:admins", "user:alice", "acme");
+      await plainStore.AssignRoleToGroupAsync("proj-alpha:admins", "Admin", "acme");
+
+      var interceptor = new SqlCommandGateInterceptor(
+         static sql => sql.Contains("PermissionGroups", StringComparison.OrdinalIgnoreCase)
+            && sql.Contains("SELECT", StringComparison.OrdinalIgnoreCase),
+         async _ =>
+         {
+            await plainStore.DeleteGroupAsync("proj-alpha:admins", "acme").ConfigureAwait(false);
+         },
+         maxMatches: 1,
+         beforeExecution: true);
+
+      var racedOptions = new DbContextOptionsBuilder<BeskarPermissionsDbContext>()
+         .UseSqlite(connectionString)
+         .AddInterceptors(interceptor)
+         .Options;
+
+      using var racedStore = new EfCorePermissionMembershipStore<BeskarPermissionsDbContext>(
+         new DelegateDbContextFactory(racedOptions),
+         clock);
+
+      var resolvedBeta = await racedStore.ResolveMembershipsAsync(
+         "user:alice",
+         "acme",
+         PermissionScope.Chain(PermissionScope.Project("beta")));
+
+      await Assert.That(resolvedBeta.GroupIds.Contains("proj-alpha:admins")).IsFalse();
+      await Assert.That(resolvedBeta.RoleNames.Contains("Admin")).IsFalse();
+   }
+
+   private sealed class RetryingExecutionStrategyFactory(ExecutionStrategyDependencies dependencies) : IExecutionStrategyFactory
+   {
+      public IExecutionStrategy Create()
+         => new RetryingSqliteExecutionStrategy(dependencies);
+   }
+
+   private sealed class RetryingSqliteExecutionStrategy(ExecutionStrategyDependencies dependencies)
+      : ExecutionStrategy(dependencies, maxRetryCount: 2, maxRetryDelay: TimeSpan.FromMilliseconds(50))
+   {
+      protected override bool ShouldRetryOn(Exception exception)
+         => false;
    }
 
    private sealed class DelegateDbContextFactory(DbContextOptions<BeskarPermissionsDbContext> options) : IDbContextFactory<BeskarPermissionsDbContext>

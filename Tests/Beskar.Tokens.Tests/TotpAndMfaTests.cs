@@ -134,11 +134,45 @@ public sealed class TotpAndMfaTests
       await Assert.That(customStore.Failures).IsEqualTo(0);
    }
 
+   [Test]
+   public async Task VerifyTotpFailsClosedWhenAtomicResetDetectsConcurrentLockoutWithReplayProtectionEnabled()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero));
+      var customStore = new SplitResponsibilityMfaReplayStore { FailResetWithLockout = true };
+      var opts = new TotpOptions { Digits = 6, PeriodSeconds = 30, EnforceReplayProtection = true };
+      var svc = new TotpService(customStore, timeProvider: clock, defaultOptions: opts);
+      var secret = new byte[20];
+      secret.AsSpan().Fill(0x55);
+      var code = new char[6];
+      svc.TryComputeTotp(secret, code, out _, clock.GetUtcNow(), opts);
+
+      var verified = svc.VerifyTotp(secret, code, "u:concurrent-lock", opts);
+
+      await Assert.That(verified.Failed).IsTrue();
+      await Assert.That(verified.Error.Code).IsEqualTo(TokenErrorCode.LockedOut);
+   }
+
+   [Test]
+   public async Task MfaReplayStoreDoesNotShortenActiveLockoutWithShorterDuration()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero));
+      var replay = new InMemoryMfaReplayStore(clock);
+
+      await Assert.That(replay.RecordFailure("u:lock", 1, TimeSpan.FromMinutes(30), clock.GetUtcNow())).IsTrue();
+      await Assert.That(replay.RecordFailure("u:lock", 1, TimeSpan.FromMinutes(1), clock.GetUtcNow())).IsTrue();
+
+      var locked = replay.IsLockedOut("u:lock", clock.GetUtcNow().AddMinutes(10), out var lockoutUntil);
+      await Assert.That(locked).IsTrue();
+      await Assert.That(lockoutUntil).IsEqualTo(clock.GetUtcNow().AddMinutes(30));
+   }
+
    private sealed class SplitResponsibilityMfaReplayStore : IMfaReplayStore
    {
       private long _lastStep = long.MinValue;
 
       public int Failures { get; private set; }
+
+      public bool FailResetWithLockout { get; set; }
 
       public bool IsLockedOut(string subjectKey, DateTimeOffset nowUtc, out DateTimeOffset? lockoutEndsAtUtc)
       {
@@ -168,6 +202,11 @@ public sealed class TotpAndMfaTests
 
       public bool TryResetFailuresIfNotLockedOut(string subjectKey, DateTimeOffset nowUtc)
       {
+         if (FailResetWithLockout)
+         {
+            return false;
+         }
+
          Failures = 0;
          return true;
       }
