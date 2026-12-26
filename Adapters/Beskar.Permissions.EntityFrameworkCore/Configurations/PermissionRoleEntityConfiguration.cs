@@ -14,8 +14,9 @@ public sealed class PermissionRoleEntityConfiguration : IEntityTypeConfiguration
    {
       builder.Metadata.SetAnnotation("Relational:TableName", "PermissionRoles");
 
-      builder.HasKey(static e => new { e.PermissionSet, e.TenantId, e.NormalizedRoleName });
+      builder.HasKey(static e => e.KeyHash);
 
+      builder.Property(static e => e.KeyHash).IsRequired().HasMaxLength(64).IsUnicode(false);
       builder.Property(static e => e.PermissionSet).IsRequired().HasMaxLength(128);
       builder.Property(static e => e.TenantId).IsRequired().HasMaxLength(128);
       builder.Property(static e => e.RoleName).IsRequired().HasMaxLength(128);

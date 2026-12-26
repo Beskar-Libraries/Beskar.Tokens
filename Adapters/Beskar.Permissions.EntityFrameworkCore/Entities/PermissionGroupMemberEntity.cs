@@ -5,6 +5,9 @@ namespace Beskar.Permissions.EntityFrameworkCore.Entities;
 /// </summary>
 public sealed class PermissionGroupMemberEntity
 {
+   /// <summary>Gets or sets the deterministic SHA-256 ordinal key hash used as the primary key.</summary>
+   public string KeyHash { get; set; } = string.Empty;
+
    /// <summary>Gets or sets the tenant identifier (<see cref="string.Empty"/> for single-tenant).</summary>
    public string TenantId { get; set; } = string.Empty;
 

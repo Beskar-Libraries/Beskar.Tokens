@@ -65,25 +65,19 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
       var now = _timeProvider.GetUtcNow();
       var expiresAt = duration > DateTimeOffset.MaxValue - now ? DateTimeOffset.MaxValue : now.Add(duration);
       var scopeKey = scope.Value;
+      var keyHash = PermissionEntityKeyHash.ForMfaElevation(tenantKey, subjectId, normalizedSession, scopeKey);
 
       for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
       {
          await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
          var set = db.Set<MfaElevationEntity>();
-         var existingRows = await set
-            .Where(e => e.TenantId == tenantKey
-               && e.SubjectId == subjectId
-               && e.SessionId == normalizedSession
-               && e.ScopeKey == scopeKey)
-            .ToListAsync(ct)
-            .ConfigureAwait(false);
-
-         var existing = FindMatching(existingRows, tenantKey, subjectId, normalizedSession, scopeKey);
+         var existing = await set.FindAsync([keyHash], ct).ConfigureAwait(false);
 
          if (existing is null)
          {
             set.Add(new MfaElevationEntity
             {
+               KeyHash = keyHash,
                TenantId = tenantKey,
                SubjectId = subjectId,
                SessionId = normalizedSession,
@@ -237,7 +231,7 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
          }
 
          var rows = await query.ToListAsync(ct).ConfigureAwait(false);
-         var removed = false;
+         List<string>? matchingKeyHashes = null;
 
          for (var i = 0; i < rows.Count; i++)
          {
@@ -260,10 +254,11 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
             }
 
             set.Remove(row);
-            removed = true;
+            matchingKeyHashes ??= new List<string>(rows.Count);
+            matchingKeyHashes.Add(row.KeyHash);
          }
 
-         if (!removed)
+         if (matchingKeyHashes is null)
          {
             return false;
          }
@@ -279,7 +274,7 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
          }
          catch (DbUpdateConcurrencyException)
          {
-            return false;
+            return await RevokeRowsIndividuallyAsync(matchingKeyHashes, ct).ConfigureAwait(false);
          }
       }
 
@@ -325,7 +320,7 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
          }
          catch (DbUpdateConcurrencyException)
          {
-            totalPruned += await PruneRowsIndividuallyAsync(expired, ct).ConfigureAwait(false);
+            totalPruned += await PruneRowsIndividuallyAsync(expired, nowTicks, ct).ConfigureAwait(false);
          }
 
          if (expired.Count < batchSize)
@@ -337,7 +332,48 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
       return totalPruned;
    }
 
-   private async ValueTask<int> PruneRowsIndividuallyAsync(List<MfaElevationEntity> candidates, CancellationToken ct)
+   private async ValueTask<bool> RevokeRowsIndividuallyAsync(List<string> keyHashes, CancellationToken ct)
+   {
+      var anyRemoved = false;
+
+      for (var i = 0; i < keyHashes.Count; i++)
+      {
+         ct.ThrowIfCancellationRequested();
+         var keyHash = keyHashes[i];
+
+         for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
+         {
+            await using var rowDb = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            var rowSet = rowDb.Set<MfaElevationEntity>();
+            var current = await rowSet.FindAsync([keyHash], ct).ConfigureAwait(false);
+
+            if (current is null)
+            {
+               break;
+            }
+
+            rowSet.Remove(current);
+
+            try
+            {
+               await rowDb.SaveChangesAsync(ct).ConfigureAwait(false);
+               anyRemoved = true;
+               break;
+            }
+            catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
+            {
+               continue;
+            }
+         }
+      }
+
+      return anyRemoved;
+   }
+
+   private async ValueTask<int> PruneRowsIndividuallyAsync(
+      List<MfaElevationEntity> candidates,
+      long nowTicks,
+      CancellationToken ct)
    {
       var pruned = 0;
 
@@ -348,11 +384,9 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
 
          await using var rowDb = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
          var rowSet = rowDb.Set<MfaElevationEntity>();
-         var current = await rowSet.FindAsync(
-            [candidate.TenantId, candidate.SubjectId, candidate.SessionId, candidate.ScopeKey],
-            ct).ConfigureAwait(false);
+         var current = await rowSet.FindAsync([candidate.KeyHash], ct).ConfigureAwait(false);
 
-         if (current is null)
+         if (current is null || current.ExpiresAtUtcTicks > nowTicks)
          {
             continue;
          }
@@ -371,27 +405,6 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
       }
 
       return pruned;
-   }
-
-   private static MfaElevationEntity? FindMatching(
-      List<MfaElevationEntity> rows,
-      string tenantKey,
-      string subjectId,
-      string sessionId,
-      string scopeKey)
-   {
-      for (var i = 0; i < rows.Count; i++)
-      {
-         if (string.Equals(rows[i].TenantId, tenantKey, StringComparison.Ordinal)
-            && string.Equals(rows[i].SubjectId, subjectId, StringComparison.Ordinal)
-            && string.Equals(rows[i].SessionId, sessionId, StringComparison.Ordinal)
-            && string.Equals(rows[i].ScopeKey, scopeKey, StringComparison.Ordinal))
-         {
-            return rows[i];
-         }
-      }
-
-      return null;
    }
 
    private static HashSet<string> BuildEffectiveScopeSet(ReadOnlySpan<PermissionScope> scopeHierarchy)

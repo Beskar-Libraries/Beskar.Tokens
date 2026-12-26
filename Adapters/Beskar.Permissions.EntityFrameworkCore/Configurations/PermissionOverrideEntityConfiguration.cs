@@ -14,8 +14,9 @@ public sealed class PermissionOverrideEntityConfiguration : IEntityTypeConfigura
    {
       builder.Metadata.SetAnnotation("Relational:TableName", "PermissionOverrides");
 
-      builder.HasKey(static e => new { e.PermissionSet, e.TenantId, e.PrincipalKind, e.PrincipalId, e.ScopeKey });
+      builder.HasKey(static e => e.KeyHash);
 
+      builder.Property(static e => e.KeyHash).IsRequired().HasMaxLength(64).IsUnicode(false);
       builder.Property(static e => e.PermissionSet).IsRequired().HasMaxLength(128);
       builder.Property(static e => e.TenantId).IsRequired().HasMaxLength(128);
       builder.Property(static e => e.PrincipalKind).IsRequired();
@@ -29,5 +30,6 @@ public sealed class PermissionOverrideEntityConfiguration : IEntityTypeConfigura
       builder.Property(static e => e.ExpiresAtUtcTicks);
 
       builder.HasIndex(static e => new { e.PermissionSet, e.TenantId, e.PrincipalKind, e.PrincipalId });
+      builder.HasIndex(static e => new { e.TenantId, e.PrincipalKind, e.PrincipalId });
    }
 }

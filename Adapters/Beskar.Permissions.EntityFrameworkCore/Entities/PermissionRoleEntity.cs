@@ -5,6 +5,9 @@ namespace Beskar.Permissions.EntityFrameworkCore.Entities;
 /// </summary>
 public sealed class PermissionRoleEntity
 {
+   /// <summary>Gets or sets the deterministic SHA-256 ordinal key hash used as the primary key.</summary>
+   public string KeyHash { get; set; } = string.Empty;
+
    /// <summary>Gets or sets the logical permission set identifier (for example <c>"ProjectPermission"</c>).</summary>
    public string PermissionSet { get; set; } = string.Empty;
 

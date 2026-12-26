@@ -21,11 +21,10 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
    private readonly IPermissionCatalog<TMask> _catalog;
    private readonly string _permissionSet;
    private readonly TimeProvider _timeProvider;
-   private readonly SemaphoreSlim _writeRefreshGate = new(1, 1);
+   private readonly DisposableAsyncGate _writeRefreshGate = new();
    private volatile InMemoryRolePermissionStore<TMask> _mirror;
    private volatile bool _hydrated;
    private long _revision;
-   private int _disposed;
 
    /// <summary>Initializes a new <see cref="EfCoreRolePermissionStore{TMask, TDbContext}"/>.</summary>
    public EfCoreRolePermissionStore(
@@ -103,9 +102,9 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       var allowCompact = mask.Except(explicitDenyMask).ToCompactString();
       var denyCompact = explicitDenyMask.ToCompactString();
       var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
+      var keyHash = PermissionEntityKeyHash.ForRole(_permissionSet, tenantKey, normalizedRole);
 
-      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-      _writeRefreshGate.Wait();
+      _writeRefreshGate.Enter(this);
 
       try
       {
@@ -115,17 +114,13 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
          {
             using var db = _contextFactory.CreateDbContext();
             var set = db.Set<PermissionRoleEntity>();
-            var existingRows = set
-               .Where(e => e.PermissionSet == _permissionSet
-                  && e.TenantId == tenantKey
-                  && e.NormalizedRoleName == normalizedRole)
-               .ToList();
-            var existing = FindMatchingRole(existingRows, _permissionSet, tenantKey, normalizedRole);
+            var existing = set.Find(keyHash);
 
             if (existing is null)
             {
                set.Add(new PermissionRoleEntity
                {
+                  KeyHash = keyHash,
                   PermissionSet = _permissionSet,
                   TenantId = tenantKey,
                   RoleName = trimmedRole,
@@ -159,7 +154,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       }
       finally
       {
-         _writeRefreshGate.Release();
+         _writeRefreshGate.Exit();
       }
    }
 
@@ -177,9 +172,9 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       var allowCompact = mask.Except(explicitDenyMask).ToCompactString();
       var denyCompact = explicitDenyMask.ToCompactString();
       var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
+      var keyHash = PermissionEntityKeyHash.ForRole(_permissionSet, tenantKey, normalizedRole);
 
-      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-      await _writeRefreshGate.WaitAsync(ct).ConfigureAwait(false);
+      await _writeRefreshGate.EnterAsync(this, ct).ConfigureAwait(false);
 
       try
       {
@@ -189,18 +184,13 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
          {
             await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
             var set = db.Set<PermissionRoleEntity>();
-            var existingRows = await set
-               .Where(e => e.PermissionSet == _permissionSet
-                  && e.TenantId == tenantKey
-                  && e.NormalizedRoleName == normalizedRole)
-               .ToListAsync(ct)
-               .ConfigureAwait(false);
-            var existing = FindMatchingRole(existingRows, _permissionSet, tenantKey, normalizedRole);
+            var existing = await set.FindAsync([keyHash], ct).ConfigureAwait(false);
 
             if (existing is null)
             {
                set.Add(new PermissionRoleEntity
                {
+                  KeyHash = keyHash,
                   PermissionSet = _permissionSet,
                   TenantId = tenantKey,
                   RoleName = trimmedRole,
@@ -234,7 +224,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       }
       finally
       {
-         _writeRefreshGate.Release();
+         _writeRefreshGate.Exit();
       }
    }
 
@@ -251,9 +241,9 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       var trimmedRole = roleName.Trim();
       var normalizedRole = trimmedRole.ToUpperInvariant();
       var normalizedTenant = string.IsNullOrEmpty(tenantKey) ? null : tenantKey;
+      var keyHash = PermissionEntityKeyHash.ForRole(_permissionSet, tenantKey, normalizedRole);
 
-      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-      _writeRefreshGate.Wait();
+      _writeRefreshGate.Enter(this);
 
       try
       {
@@ -265,12 +255,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
          {
             using var db = _contextFactory.CreateDbContext();
             var set = db.Set<PermissionRoleEntity>();
-            var existingRows = set
-               .Where(e => e.PermissionSet == _permissionSet
-                  && e.TenantId == tenantKey
-                  && e.NormalizedRoleName == normalizedRole)
-               .ToList();
-            var existing = FindMatchingRole(existingRows, _permissionSet, tenantKey, normalizedRole);
+            var existing = set.Find(keyHash);
 
             if (existing is null)
             {
@@ -306,7 +291,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       }
       finally
       {
-         _writeRefreshGate.Release();
+         _writeRefreshGate.Exit();
       }
    }
 
@@ -323,9 +308,9 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       var trimmedRole = roleName.Trim();
       var normalizedRole = trimmedRole.ToUpperInvariant();
       var normalizedTenant = string.IsNullOrEmpty(tenantKey) ? null : tenantKey;
+      var keyHash = PermissionEntityKeyHash.ForRole(_permissionSet, tenantKey, normalizedRole);
 
-      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-      await _writeRefreshGate.WaitAsync(ct).ConfigureAwait(false);
+      await _writeRefreshGate.EnterAsync(this, ct).ConfigureAwait(false);
 
       try
       {
@@ -337,13 +322,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
          {
             await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
             var set = db.Set<PermissionRoleEntity>();
-            var existingRows = await set
-               .Where(e => e.PermissionSet == _permissionSet
-                  && e.TenantId == tenantKey
-                  && e.NormalizedRoleName == normalizedRole)
-               .ToListAsync(ct)
-               .ConfigureAwait(false);
-            var existing = FindMatchingRole(existingRows, _permissionSet, tenantKey, normalizedRole);
+            var existing = await set.FindAsync([keyHash], ct).ConfigureAwait(false);
 
             if (existing is null)
             {
@@ -379,15 +358,14 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       }
       finally
       {
-         _writeRefreshGate.Release();
+         _writeRefreshGate.Exit();
       }
    }
 
    /// <summary>Reloads all persisted role overrides for this permission set from EF Core into a fresh atomic mirror.</summary>
    public async ValueTask RefreshAsync(CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-      await _writeRefreshGate.WaitAsync(ct).ConfigureAwait(false);
+      await _writeRefreshGate.EnterAsync(this, ct).ConfigureAwait(false);
 
       try
       {
@@ -395,7 +373,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       }
       finally
       {
-         _writeRefreshGate.Release();
+         _writeRefreshGate.Exit();
       }
    }
 
@@ -406,8 +384,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
          return;
       }
 
-      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-      _writeRefreshGate.Wait();
+      _writeRefreshGate.Enter(this);
 
       try
       {
@@ -415,7 +392,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       }
       finally
       {
-         _writeRefreshGate.Release();
+         _writeRefreshGate.Exit();
       }
    }
 
@@ -490,31 +467,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
 
    /// <summary>Disposes internal synchronization resources held by this store.</summary>
    public void Dispose()
-   {
-      if (Interlocked.Exchange(ref _disposed, 1) == 0)
-      {
-         _writeRefreshGate.Dispose();
-      }
-   }
-
-   private static PermissionRoleEntity? FindMatchingRole(
-      List<PermissionRoleEntity> rows,
-      string permissionSet,
-      string tenantKey,
-      string normalizedRole)
-   {
-      for (var i = 0; i < rows.Count; i++)
-      {
-         if (string.Equals(rows[i].PermissionSet, permissionSet, StringComparison.Ordinal)
-            && string.Equals(rows[i].TenantId, tenantKey, StringComparison.Ordinal)
-            && string.Equals(rows[i].NormalizedRoleName, normalizedRole, StringComparison.Ordinal))
-         {
-            return rows[i];
-         }
-      }
-
-      return null;
-   }
+      => _writeRefreshGate.Dispose();
 
    private static bool TryParseMaskStrict(string raw, out TMask mask)
    {

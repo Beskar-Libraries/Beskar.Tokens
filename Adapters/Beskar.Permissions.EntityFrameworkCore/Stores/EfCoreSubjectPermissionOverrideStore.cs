@@ -198,20 +198,13 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
       var allowCompact = isClearing ? string.Empty : additionalGrants.ToCompactString();
       var denyCompact = isClearing ? string.Empty : explicitDenies.ToCompactString();
       long? expTicks = expiresAtUtc?.UtcTicks;
+      var keyHash = PermissionEntityKeyHash.ForOverride(_permissionSet, tenantKey, kindByte, principalId, scopeKey);
 
       for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
       {
          await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
          var set = db.Set<PermissionOverrideEntity>();
-         var existingRows = await set
-            .Where(o => o.PermissionSet == _permissionSet
-               && o.TenantId == tenantKey
-               && o.PrincipalKind == kindByte
-               && o.PrincipalId == principalId
-               && o.ScopeKey == scopeKey)
-            .ToListAsync(ct)
-            .ConfigureAwait(false);
-         var existing = FindMatchingOverride(existingRows, _permissionSet, tenantKey, principalId, scopeKey);
+         var existing = await set.FindAsync([keyHash], ct).ConfigureAwait(false);
 
          if (isClearing)
          {
@@ -241,6 +234,7 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
          {
             set.Add(new PermissionOverrideEntity
             {
+               KeyHash = keyHash,
                PermissionSet = _permissionSet,
                TenantId = tenantKey,
                PrincipalKind = kindByte,
@@ -291,20 +285,13 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
 
       var scopeKey = scope.Value;
       var kindByte = (byte)kind;
+      var keyHash = PermissionEntityKeyHash.ForOverride(_permissionSet, tenantKey, kindByte, principalId, scopeKey);
 
       for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
       {
          await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
          var set = db.Set<PermissionOverrideEntity>();
-         var existingRows = await set
-            .Where(o => o.PermissionSet == _permissionSet
-               && o.TenantId == tenantKey
-               && o.PrincipalKind == kindByte
-               && o.PrincipalId == principalId
-               && o.ScopeKey == scopeKey)
-            .ToListAsync(ct)
-            .ConfigureAwait(false);
-         var existing = FindMatchingOverride(existingRows, _permissionSet, tenantKey, principalId, scopeKey);
+         var existing = await set.FindAsync([keyHash], ct).ConfigureAwait(false);
 
          if (existing is null)
          {
@@ -330,27 +317,6 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
       }
 
       return false;
-   }
-
-   private static PermissionOverrideEntity? FindMatchingOverride(
-      List<PermissionOverrideEntity> rows,
-      string permissionSet,
-      string tenantKey,
-      string principalId,
-      string scopeKey)
-   {
-      for (var i = 0; i < rows.Count; i++)
-      {
-         if (string.Equals(rows[i].PermissionSet, permissionSet, StringComparison.Ordinal)
-            && string.Equals(rows[i].TenantId, tenantKey, StringComparison.Ordinal)
-            && string.Equals(rows[i].PrincipalId, principalId, StringComparison.Ordinal)
-            && string.Equals(rows[i].ScopeKey, scopeKey, StringComparison.Ordinal))
-         {
-            return rows[i];
-         }
-      }
-
-      return null;
    }
 
    private static bool TryParseMaskStrict(string raw, out TMask mask)
