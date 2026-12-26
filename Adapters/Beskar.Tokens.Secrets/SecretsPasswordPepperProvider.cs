@@ -58,6 +58,7 @@ public sealed class SecretsPasswordPepperProvider : IPasswordPepperProvider
       }
 
       var slice = destination[..KeyRingExportLength];
+      var exported = false;
 
       try
       {
@@ -65,18 +66,24 @@ public sealed class SecretsPasswordPepperProvider : IPasswordPepperProvider
 
          if (result.Failed)
          {
-            CryptographicOperations.ZeroMemory(slice);
             return new(SecretsSymmetricTokenKeyProvider.MapSecretError(result.Error));
          }
 
          keyId = SecretsSymmetricTokenKeyProvider.FormatKeyId(_keyName, result.Success.Version);
          bytesWritten = KeyRingExportLength;
+         exported = true;
          return new();
       }
       catch (ObjectDisposedException)
       {
-         CryptographicOperations.ZeroMemory(slice);
          return new(TokenError.Create(TokenErrorCode.Disposed, "Underlying secret key ring has been disposed."));
+      }
+      finally
+      {
+         if (!exported)
+         {
+            CryptographicOperations.ZeroMemory(slice);
+         }
       }
    }
 
@@ -97,6 +104,7 @@ public sealed class SecretsPasswordPepperProvider : IPasswordPepperProvider
       }
 
       var slice = destination[..KeyRingExportLength];
+      var exported = false;
 
       try
       {
@@ -104,17 +112,23 @@ public sealed class SecretsPasswordPepperProvider : IPasswordPepperProvider
 
          if (result.Failed)
          {
-            CryptographicOperations.ZeroMemory(slice);
             return new(SecretsSymmetricTokenKeyProvider.MapSecretError(result.Error));
          }
 
          bytesWritten = KeyRingExportLength;
+         exported = true;
          return new();
       }
       catch (ObjectDisposedException)
       {
-         CryptographicOperations.ZeroMemory(slice);
          return new(TokenError.Create(TokenErrorCode.Disposed, "Underlying secret key ring has been disposed."));
+      }
+      finally
+      {
+         if (!exported)
+         {
+            CryptographicOperations.ZeroMemory(slice);
+         }
       }
    }
 

@@ -267,7 +267,7 @@ public sealed class BeskarTokenAuthenticationMiddleware
             IsAuthenticated = true,
             SubjectId = v.Subject,
             TenantId = v.TenantId,
-            TokenId = v.TokenId,
+            TokenId = string.IsNullOrWhiteSpace(v.TokenId) ? null : v.TokenId.Trim(),
             Format = v.Version == PasetoVersion.V3
                ? (v.Purpose == PasetoPurpose.Local ? TokenFormat.PasetoV3Local : TokenFormat.PasetoV3Public)
                : (v.Purpose == PasetoPurpose.Local ? TokenFormat.PasetoV4Local : TokenFormat.PasetoV4Public),
@@ -307,7 +307,7 @@ public sealed class BeskarTokenAuthenticationMiddleware
             IsAuthenticated = true,
             SubjectId = v.Subject,
             TenantId = v.TenantId,
-            TokenId = v.TokenId,
+            TokenId = string.IsNullOrWhiteSpace(v.TokenId) ? null : v.TokenId.Trim(),
             Format = TokenFormat.Jwt,
             Scopes = v.Scopes,
             Roles = v.Roles,

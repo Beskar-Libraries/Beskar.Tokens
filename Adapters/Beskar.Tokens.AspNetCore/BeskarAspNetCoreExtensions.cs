@@ -192,7 +192,21 @@ public static class BeskarAspNetCoreExtensions
       {
          if (!TMask.TryParse(auth.PermissionMaskRaw.AsSpan(), CultureInfo.InvariantCulture, out embeddedMask))
          {
-            return CreateForbiddenResult(httpContext, PermissionDenyReason.MissingPermissions);
+            var malformedReq = new PermissionEvaluationRequest<TMask>
+            {
+               IsAuthenticated = true,
+               SubjectId = auth.SubjectId,
+               TenantId = auth.TenantId,
+               TargetTenantId = targetTenantId,
+               GrantedMask = TMask.Empty,
+               RequiredMask = requiredMask,
+               Mode = PermissionCheckMode.All,
+               Resource = resource ?? httpContext.Request.Path.Value,
+               Action = httpContext.Request.Method
+            };
+
+            var malformedDecision = engine.Evaluate(in malformedReq);
+            return CreateForbiddenResult(httpContext, malformedDecision.DenyReason);
          }
 
          hasEmbeddedMask = true;
@@ -214,6 +228,7 @@ public static class BeskarAspNetCoreExtensions
       TMask granted;
       TMask combinedDenies;
       DateTimeOffset? effectiveMfaVerifiedAt;
+      DateTimeOffset? effectiveMfaElevationExpiresAt = null;
 
       if (auth.Format == TokenFormat.ApiKey)
       {
@@ -278,16 +293,22 @@ public static class BeskarAspNetCoreExtensions
             && elevationStore is not null
             && !string.IsNullOrWhiteSpace(auth.SubjectId))
          {
+            var sessionId = string.IsNullOrWhiteSpace(auth.TokenId) ? null : auth.TokenId.Trim();
             var grant = await elevationStore.GetActiveElevationAsync(
                auth.SubjectId,
                auth.TenantId,
-               auth.TokenId,
+               sessionId,
                scopeHierarchy,
                httpContext.RequestAborted).ConfigureAwait(false);
 
-            if (grant is not null && (!effectiveMfaVerifiedAt.HasValue || grant.VerifiedAtUtc > effectiveMfaVerifiedAt.Value))
+            var now = engine.TimeProvider.GetUtcNow();
+
+            if (grant is not null
+               && grant.IsApplicableTo(auth.SubjectId, auth.TenantId, sessionId, scopeHierarchy, now)
+               && (!effectiveMfaVerifiedAt.HasValue || grant.VerifiedAtUtc > effectiveMfaVerifiedAt.Value))
             {
                effectiveMfaVerifiedAt = grant.VerifiedAtUtc;
+               effectiveMfaElevationExpiresAt = grant.ExpiresAtUtc;
             }
          }
       }
@@ -308,7 +329,10 @@ public static class BeskarAspNetCoreExtensions
          requireMfa: requireMfa,
          maxMfaAge: maxMfaAge,
          resource: resource ?? httpContext.Request.Path.Value,
-         action: httpContext.Request.Method);
+         action: httpContext.Request.Method) with
+      {
+         MfaElevationExpiresAtUtc = effectiveMfaElevationExpiresAt
+      };
 
       var decision = engine.Evaluate(in evalReq);
 

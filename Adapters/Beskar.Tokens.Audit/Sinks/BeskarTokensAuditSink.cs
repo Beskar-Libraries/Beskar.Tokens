@@ -195,16 +195,36 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
 
             try
             {
-               await _drainTask.ConfigureAwait(false);
+               await _drainTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
                // ignored
             }
+            catch (TimeoutException)
+            {
+               // ignored
+            }
+         }
+         catch (OperationCanceledException)
+         {
+            // ignored
          }
          finally
          {
-            _shutdownCts.Dispose();
+            if (_drainTask.IsCompleted)
+            {
+               _shutdownCts.Dispose();
+            }
+            else
+            {
+               _ = _drainTask.ContinueWith(
+                  static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                  _shutdownCts,
+                  CancellationToken.None,
+                  TaskContinuationOptions.ExecuteSynchronously,
+                  TaskScheduler.Default);
+            }
          }
 
          return;
@@ -212,9 +232,13 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
 
       try
       {
-         await _drainTask.ConfigureAwait(false);
+         await _drainTask.WaitAsync(_options.ShutdownDrainTimeout).ConfigureAwait(false);
       }
       catch (OperationCanceledException)
+      {
+         // ignored
+      }
+      catch (TimeoutException)
       {
          // ignored
       }
@@ -536,7 +560,7 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
       {
          for (var i = 0; i < value.Length; i++)
          {
-            if (char.IsControl(value[i]))
+            if (char.IsControl(value[i]) || char.IsSurrogate(value[i]))
             {
                needsSanitize = true;
                break;

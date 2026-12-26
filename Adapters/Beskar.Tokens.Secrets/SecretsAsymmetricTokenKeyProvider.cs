@@ -27,9 +27,13 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
 
    private readonly AsymmetricSigningKeyRing _signingKeyRing;
    private readonly string _keyName;
+   private readonly TimeProvider _timeProvider;
 
    /// <summary>Initializes a new <see cref="SecretsAsymmetricTokenKeyProvider"/>.</summary>
-   public SecretsAsymmetricTokenKeyProvider(AsymmetricSigningKeyRing signingKeyRing, string keyName)
+   public SecretsAsymmetricTokenKeyProvider(
+      AsymmetricSigningKeyRing signingKeyRing,
+      string keyName,
+      TimeProvider? timeProvider = null)
    {
       ArgumentNullException.ThrowIfNull(signingKeyRing);
       ArgumentException.ThrowIfNullOrWhiteSpace(keyName);
@@ -44,6 +48,7 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
 
       _signingKeyRing = signingKeyRing;
       _keyName = keyName;
+      _timeProvider = timeProvider ?? TimeProvider.System;
    }
 
    /// <summary>Gets the logical signing key family name in <see cref="AsymmetricSigningKeyRing"/>.</summary>
@@ -162,6 +167,9 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
 
       try
       {
+         var now = _timeProvider.GetUtcNow();
+         var pubKeys = _signingKeyRing.ExportPublicKeys(_keyName);
+
          if (!keyId.IsEmpty)
          {
             if (!SecretsSymmetricTokenKeyProvider.TryParseKeyId(keyId, out var parsedName, out var version)
@@ -170,19 +178,41 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
                return new(TokenError.KeyNotFound(new string(keyId)));
             }
 
+            for (var i = 0; i < pubKeys.Count; i++)
+            {
+               var info = pubKeys[i];
+
+               if (info.Version == version)
+               {
+                  if (info.State == KeyVersionState.Revoked)
+                  {
+                     return new(TokenError.KeyRevoked(new string(keyId)));
+                  }
+
+                  if (info.ExpiresAt is { } expiresAt && now >= expiresAt)
+                  {
+                     return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Key '{new string(keyId)}' has expired."));
+                  }
+
+                  break;
+               }
+            }
+
             return VerifyVersionedSignature(signingAlg, version, data, signature);
          }
 
-         var pubKeys = _signingKeyRing.ExportPublicKeys(_keyName);
-
          for (var i = pubKeys.Count - 1; i >= 0; i--)
          {
-            if (pubKeys[i].Algorithm != signingAlg || pubKeys[i].State == KeyVersionState.Revoked)
+            var info = pubKeys[i];
+
+            if (info.Algorithm != signingAlg
+               || info.State == KeyVersionState.Revoked
+               || (info.ExpiresAt is { } expiresAt && now >= expiresAt))
             {
                continue;
             }
 
-            var res = VerifyVersionedSignature(signingAlg, pubKeys[i].Version, data, signature);
+            var res = VerifyVersionedSignature(signingAlg, info.Version, data, signature);
 
             if (!res.Failed)
             {
@@ -307,6 +337,7 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
 
       try
       {
+         var now = _timeProvider.GetUtcNow();
          var pubKeys = _signingKeyRing.ExportPublicKeys(_keyName);
 
          if (!keyId.IsEmpty)
@@ -319,14 +350,21 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
 
             for (var i = 0; i < pubKeys.Count; i++)
             {
-               if (pubKeys[i].Version == version)
+               var info = pubKeys[i];
+
+               if (info.Version == version)
                {
-                  if (pubKeys[i].State == KeyVersionState.Revoked)
+                  if (info.State == KeyVersionState.Revoked)
                   {
                      return new(TokenError.KeyRevoked(new string(keyId)));
                   }
 
-                  return VerifyPasetoV3WithPublicInfo(pubKeys[i], message, footer, implicitAssertion, signature);
+                  if (info.ExpiresAt is { } expiresAt && now >= expiresAt)
+                  {
+                     return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Key '{new string(keyId)}' has expired."));
+                  }
+
+                  return VerifyPasetoV3WithPublicInfo(info, message, footer, implicitAssertion, signature);
                }
             }
 
@@ -336,12 +374,16 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
 
          for (var i = pubKeys.Count - 1; i >= 0; i--)
          {
-            if (pubKeys[i].Algorithm != SigningAlgorithm.EcdsaP384Sha384 || pubKeys[i].State == KeyVersionState.Revoked)
+            var info = pubKeys[i];
+
+            if (info.Algorithm != SigningAlgorithm.EcdsaP384Sha384
+               || info.State == KeyVersionState.Revoked
+               || (info.ExpiresAt is { } expiresAt && now >= expiresAt))
             {
                continue;
             }
 
-            var res = VerifyPasetoV3WithPublicInfo(pubKeys[i], message, footer, implicitAssertion, signature);
+            var res = VerifyPasetoV3WithPublicInfo(info, message, footer, implicitAssertion, signature);
 
             if (!res.Failed)
             {

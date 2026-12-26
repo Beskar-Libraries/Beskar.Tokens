@@ -39,7 +39,10 @@ public static class SecretsTokenServiceCollectionExtensions
          ArgumentException.ThrowIfNullOrWhiteSpace(keyName);
 
          services.Replace(ServiceDescriptor.Singleton<IAsymmetricTokenKeyProvider>(sp =>
-            new SecretsAsymmetricTokenKeyProvider(sp.GetRequiredService<AsymmetricSigningKeyRing>(), keyName)));
+            new SecretsAsymmetricTokenKeyProvider(
+               sp.GetRequiredService<AsymmetricSigningKeyRing>(),
+               keyName,
+               sp.GetService<TimeProvider>())));
 
          return services;
       }

@@ -20,8 +20,8 @@ public static class TokenAuditServiceCollectionExtensions
       {
          ArgumentNullException.ThrowIfNull(services);
 
-         services.TryAddSingleton(sp =>
-            new BeskarTokensAuditSink(sp.GetRequiredService<IAuditRecorder>(), options));
+         services.Replace(ServiceDescriptor.Singleton(sp =>
+            new BeskarTokensAuditSink(sp.GetRequiredService<IAuditRecorder>(), options)));
          services.Replace(ServiceDescriptor.Singleton<ITokenAuditSink>(static sp =>
             sp.GetRequiredService<BeskarTokensAuditSink>()));
          services.Replace(ServiceDescriptor.Singleton<IPermissionAuditObserver>(static sp =>

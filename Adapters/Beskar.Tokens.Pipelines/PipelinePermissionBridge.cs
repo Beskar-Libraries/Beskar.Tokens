@@ -160,14 +160,19 @@ public static class PipelinePermissionBridge
 
          if (principal.IsAuthenticated && HasMalformedEmbeddedMask<TMask>(principal.Scopes.Span))
          {
-            return new PermissionEvaluationResult<TMask>(
-               IsAllowed: false,
-               DenyReason: PermissionDenyReason.MissingPermissions,
-               EffectiveMask: TMask.Empty,
-               MissingMask: requiredMask,
-               DeniedByExplicitDenyMask: TMask.Empty,
-               AttenuatedByScopeMask: TMask.Empty,
-               EvaluatedAtUtc: DateTimeOffset.UtcNow);
+            var malformedReq = new PermissionEvaluationRequest<TMask>
+            {
+               IsAuthenticated = true,
+               SubjectId = principal.UserId,
+               TenantId = principal.TenantId,
+               TargetTenantId = targetTenantId,
+               GrantedMask = TMask.Empty,
+               ExplicitDenyMask = explicitDenies,
+               RequiredMask = requiredMask,
+               Mode = PermissionCheckMode.All
+            };
+
+            return engine.Evaluate(in malformedReq);
          }
 
          var ctx = ToPermissionContext(
@@ -250,16 +255,40 @@ public static class PipelinePermissionBridge
             }
          }
 
+         if (!principal.IsAuthenticated)
+         {
+            return evaluator.EvaluateAsync(new ScopedPermissionEvaluationRequest<TMask>
+            {
+               IsAuthenticated = false,
+               SubjectId = principal.UserId,
+               TenantId = principal.TenantId,
+               TargetTenantId = targetTenantId,
+               ScopeHierarchy = scopeHierarchy is { Length: > 0 } ? scopeHierarchy : [PermissionScope.Global],
+               RequiredMask = requiredMask,
+               Mode = mode,
+               ResolveSubjectDirectoryPermissions = false,
+               Resource = resource,
+               Action = action
+            }, ct);
+         }
+
          if (malformedEmbedded)
          {
-            return ValueTask.FromResult(new PermissionEvaluationResult<TMask>(
-               IsAllowed: false,
-               DenyReason: PermissionDenyReason.MissingPermissions,
-               EffectiveMask: TMask.Empty,
-               MissingMask: requiredMask,
-               DeniedByExplicitDenyMask: TMask.Empty,
-               AttenuatedByScopeMask: TMask.Empty,
-               EvaluatedAtUtc: DateTimeOffset.UtcNow));
+            return evaluator.EvaluateAsync(new ScopedPermissionEvaluationRequest<TMask>
+            {
+               IsAuthenticated = true,
+               SubjectId = principal.UserId,
+               SessionId = principal.TokenId,
+               TenantId = principal.TenantId,
+               TargetTenantId = targetTenantId,
+               ScopeHierarchy = scopeHierarchy is { Length: > 0 } ? scopeHierarchy : [PermissionScope.Global],
+               RequiredMask = requiredMask,
+               Mode = PermissionCheckMode.All,
+               DirectDenies = explicitDenies,
+               ResolveSubjectDirectoryPermissions = false,
+               Resource = resource,
+               Action = action
+            }, ct);
          }
 
          var effectiveScopes = cleanScopes is null ? [] : cleanScopes.ToArray();
@@ -278,7 +307,7 @@ public static class PipelinePermissionBridge
             TokenScopes = effectiveScopes,
             EmbeddedPermissionMask = embeddedMask,
             DirectDenies = explicitDenies,
-            AttenuateByTokenScopes = attenuateByTokenScopes,
+            AttenuateByTokenScopes = isApiKey || attenuateByTokenScopes,
             TreatTokenScopesAsGrants = isApiKey ? !embeddedMask.HasValue : treatTokenScopesAsGrants,
             ResolveSubjectDirectoryPermissions = !isApiKey,
             RequireMfa = requireMfa,

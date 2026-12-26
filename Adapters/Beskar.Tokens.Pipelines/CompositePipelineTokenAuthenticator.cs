@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
+using Beskar.Memory.Results;
 using Beskar.Pipelines.Contracts.Interfaces;
 using Beskar.Pipelines.Contracts.Models;
 using Beskar.Tokens.ApiKeys;
@@ -65,6 +66,11 @@ public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
       if (!principal.IsAuthenticated || string.IsNullOrWhiteSpace(principal.UserId))
       {
          throw new ArgumentException("Cannot issue a token for an anonymous principal.", nameof(principal));
+      }
+
+      if (PipelinePrincipalOrigin.IsApiKey(principal))
+      {
+         throw new ArgumentException("Cannot issue a bearer token directly from an API-key principal.", nameof(principal));
       }
 
       var now = _timeProvider.GetUtcNow();
@@ -218,10 +224,32 @@ public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
          {
             token.CopyTo(rented);
             var mem = rented.AsMemory(0, token.Length);
-            var task = _apiKeyService.ValidateAsync(mem, _options.ApiKeyValidation);
-            var res = task.IsCompletedSuccessfully
-               ? task.Result
-               : task.AsTask().GetAwaiter().GetResult();
+            Result<ApiKeyValidationResult, TokenError> res;
+            var prevSyncContext = SynchronizationContext.Current;
+
+            if (prevSyncContext is not null)
+            {
+               SynchronizationContext.SetSynchronizationContext(null);
+
+               try
+               {
+                  var task = _apiKeyService.ValidateAsync(mem, _options.ApiKeyValidation);
+                  res = task.IsCompletedSuccessfully
+                     ? task.Result
+                     : task.AsTask().GetAwaiter().GetResult();
+               }
+               finally
+               {
+                  SynchronizationContext.SetSynchronizationContext(prevSyncContext);
+               }
+            }
+            else
+            {
+               var task = _apiKeyService.ValidateAsync(mem, _options.ApiKeyValidation);
+               res = task.IsCompletedSuccessfully
+                  ? task.Result
+                  : task.AsTask().GetAwaiter().GetResult();
+            }
 
             if (res.Failed || string.IsNullOrWhiteSpace(res.Success.Record.OwnerId))
             {

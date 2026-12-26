@@ -67,6 +67,7 @@ public sealed class SecretsSymmetricTokenKeyProvider : ISymmetricTokenKeyProvide
       }
 
       var slice = destination[..KeyRingExportLength];
+      var exported = false;
 
       try
       {
@@ -74,7 +75,6 @@ public sealed class SecretsSymmetricTokenKeyProvider : ISymmetricTokenKeyProvide
 
          if (result.Failed)
          {
-            CryptographicOperations.ZeroMemory(slice);
             return new(MapSecretError(result.Error));
          }
 
@@ -82,18 +82,24 @@ public sealed class SecretsSymmetricTokenKeyProvider : ISymmetricTokenKeyProvide
 
          if (result.Success.ExpiresAt.HasValue && _timeProvider.GetUtcNow() >= result.Success.ExpiresAt.Value)
          {
-            CryptographicOperations.ZeroMemory(slice);
             return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Key '{formattedKeyId}' has expired."));
          }
 
          keyId = formattedKeyId;
          bytesWritten = KeyRingExportLength;
+         exported = true;
          return new();
       }
       catch (ObjectDisposedException)
       {
-         CryptographicOperations.ZeroMemory(slice);
          return new(TokenError.Create(TokenErrorCode.Disposed, "Underlying secret key ring has been disposed."));
+      }
+      finally
+      {
+         if (!exported)
+         {
+            CryptographicOperations.ZeroMemory(slice);
+         }
       }
    }
 
@@ -118,6 +124,7 @@ public sealed class SecretsSymmetricTokenKeyProvider : ISymmetricTokenKeyProvide
       }
 
       var slice = destination[..KeyRingExportLength];
+      var exported = false;
 
       try
       {
@@ -125,23 +132,28 @@ public sealed class SecretsSymmetricTokenKeyProvider : ISymmetricTokenKeyProvide
 
          if (result.Failed)
          {
-            CryptographicOperations.ZeroMemory(slice);
             return new(MapSecretError(result.Error));
          }
 
          if (result.Success.ExpiresAt.HasValue && _timeProvider.GetUtcNow() >= result.Success.ExpiresAt.Value)
          {
-            CryptographicOperations.ZeroMemory(slice);
             return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Key '{new string(keyId)}' has expired."));
          }
 
          bytesWritten = KeyRingExportLength;
+         exported = true;
          return new();
       }
       catch (ObjectDisposedException)
       {
-         CryptographicOperations.ZeroMemory(slice);
          return new(TokenError.Create(TokenErrorCode.Disposed, "Underlying secret key ring has been disposed."));
+      }
+      finally
+      {
+         if (!exported)
+         {
+            CryptographicOperations.ZeroMemory(slice);
+         }
       }
    }
 
