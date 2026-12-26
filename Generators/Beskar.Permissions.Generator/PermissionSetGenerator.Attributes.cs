@@ -24,6 +24,11 @@ public sealed partial class PermissionSetGenerator
 
    private static bool MatchesMetadataName(INamedTypeSymbol symbol, string fullMetadataName)
    {
+      if (symbol.ContainingType is not null)
+      {
+         return false;
+      }
+
       var span = fullMetadataName.AsSpan();
       var dot = span.LastIndexOf('.');
 

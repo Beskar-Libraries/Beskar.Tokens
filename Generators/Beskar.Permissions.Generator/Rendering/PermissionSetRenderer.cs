@@ -297,7 +297,7 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
       writer.WriteLine("public string ToCompactString() => _mask.ToCompactString();");
       writer.WriteLineInterpolated($"public static bool TryParseCompact(global::System.ReadOnlySpan<char> input, out {maskName} result)");
       writer.OpenBody();
-      writer.WriteLineInterpolated($"if ({backingMaskType}.TryParseCompact(input, out var inner))");
+      writer.WriteLineInterpolated($"if ({backingMaskType}.TryParseCompact(input, out var inner) && inner.Except(All._mask).IsEmpty)");
       writer.OpenBody();
       writer.WriteLine("result = new(inner);");
       writer.WriteLine("return true;");
@@ -311,12 +311,26 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
       writer.WriteLine("public bool TryFormat(global::System.Span<char> destination, out int charsWritten, global::System.ReadOnlySpan<char> format = default, global::System.IFormatProvider? provider = null) => _mask.TryFormat(destination, out charsWritten, format, provider);");
       writer.WriteLine("public string ToString(string? format, global::System.IFormatProvider? formatProvider) => _mask.ToString(format, formatProvider);");
       writer.WriteLine("public override string ToString() => _mask.ToString();");
-      writer.WriteLineInterpolated($"public static {maskName} Parse(string s, global::System.IFormatProvider? provider) => new({backingMaskType}.Parse(s, provider));");
-      writer.WriteLineInterpolated($"public static {maskName} Parse(global::System.ReadOnlySpan<char> s, global::System.IFormatProvider? provider) => new({backingMaskType}.Parse(s, provider));");
+      writer.WriteLineInterpolated($"public static {maskName} Parse(string s, global::System.IFormatProvider? provider)");
+      writer.OpenBody();
+      writer.WriteLine("global::System.ArgumentNullException.ThrowIfNull(s);");
+      writer.WriteLine("return Parse(global::System.MemoryExtensions.AsSpan(s), provider);");
+      writer.CloseBody();
+      writer.WriteLine();
+      writer.WriteLineInterpolated($"public static {maskName} Parse(global::System.ReadOnlySpan<char> s, global::System.IFormatProvider? provider)");
+      writer.OpenBody();
+      writer.WriteLine("if (!TryParse(s, provider, out var result))");
+      writer.OpenBody();
+      writer.WriteLineInterpolated($"throw new global::System.FormatException(\"Input is not a valid {maskName} representation.\");");
+      writer.CloseBody();
+      writer.WriteLine();
+      writer.WriteLine("return result;");
+      writer.CloseBody();
+      writer.WriteLine();
       writer.WriteLineInterpolated($"public static bool TryParse(string? s, global::System.IFormatProvider? provider, out {maskName} result) => TryParse(global::System.MemoryExtensions.AsSpan(s), provider, out result);");
       writer.WriteLineInterpolated($"public static bool TryParse(global::System.ReadOnlySpan<char> s, global::System.IFormatProvider? provider, out {maskName} result)");
       writer.OpenBody();
-      writer.WriteLineInterpolated($"if ({backingMaskType}.TryParse(s, provider, out var inner))");
+      writer.WriteLineInterpolated($"if ({backingMaskType}.TryParse(s, provider, out var inner) && inner.Except(All._mask).IsEmpty)");
       writer.OpenBody();
       writer.WriteLine("result = new(inner);");
       writer.WriteLine("return true;");
@@ -679,6 +693,11 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
       writer.WriteLine();
       writer.WriteLine("var span = global::System.MemoryExtensions.AsSpan(value);");
       writer.WriteLine();
+      writer.WriteLineInterpolated($"if ({maskName}.TryParseScope(span, out var singleScope))");
+      writer.OpenBody();
+      writer.WriteLine("return singleScope;");
+      writer.CloseBody();
+      writer.WriteLine();
       writer.WriteLineInterpolated($"if ({maskName}.TryParse(span, global::System.Globalization.CultureInfo.InvariantCulture, out var parsed))");
       writer.OpenBody();
       writer.WriteLine("return parsed;");
@@ -900,6 +919,10 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
                sb.Append("\\\"");
                break;
 
+            case '\0':
+               sb.Append("\\0");
+               break;
+
             case '\r':
                sb.Append("\\r");
                break;
@@ -913,7 +936,16 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
                break;
 
             default:
-               sb.Append(ch);
+               if (ch == '\u0085' || ch == '\u2028' || ch == '\u2029' || char.IsControl(ch))
+               {
+                  sb.Append("\\u");
+                  sb.Append(((int)ch).ToString("X4", CultureInfo.InvariantCulture));
+               }
+               else
+               {
+                  sb.Append(ch);
+               }
+
                break;
          }
       }

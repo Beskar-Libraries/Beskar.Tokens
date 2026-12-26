@@ -94,17 +94,26 @@ public sealed partial class PermissionSetGenerator
          }
       }
 
+      var defaultBaseName = BuildDefaultBaseName(enumSymbol);
       var maskTypeName = string.IsNullOrEmpty(customMaskTypeName)
-         ? enumSymbol.Name + "Mask"
+         ? defaultBaseName + "Mask"
          : customMaskTypeName!;
-      var catalogTypeName = enumSymbol.Name + "Catalog";
-      var extensionsTypeName = enumSymbol.Name + "PermissionExtensions";
+      var companionBaseName = string.IsNullOrEmpty(customMaskTypeName)
+         ? defaultBaseName
+         : DeriveCompanionBaseName(maskTypeName);
+      var catalogTypeName = companionBaseName + "Catalog";
+      var extensionsTypeName = companionBaseName + "PermissionExtensions";
+      var converterTypeName = maskTypeName + "JsonConverter";
 
-      if (!SyntaxFacts.IsValidIdentifier(maskTypeName)
-         || SyntaxFacts.GetKeywordKind(maskTypeName) != SyntaxKind.None
-         || string.Equals(maskTypeName, enumSymbol.Name, StringComparison.Ordinal)
-         || string.Equals(maskTypeName, catalogTypeName, StringComparison.Ordinal)
-         || string.Equals(maskTypeName, extensionsTypeName, StringComparison.Ordinal))
+      if (!IsValidMaskTypeName(maskTypeName)
+         || HasTypeNameCollision(
+            enumSymbol,
+            maskTypeName,
+            catalogTypeName,
+            extensionsTypeName,
+            converterTypeName,
+            generateCatalog,
+            generateJsonConverter))
       {
          diagnostics.Add(InvalidMaskTypeName.Id, enumLocation, maskTypeName, enumSymbol.Name);
          return diagnostics.Build();
@@ -179,7 +188,7 @@ public sealed partial class PermissionSetGenerator
                      break;
 
                   case "Bit":
-                     if (arg.Value.Value is int bitVal)
+                     if (arg.Value.Value is int bitVal && bitVal != -1)
                      {
                         explicitBit = bitVal;
                         hasExplicitBit = true;
@@ -220,12 +229,16 @@ public sealed partial class PermissionSetGenerator
 
          if (resolvedBit >= explicitCapacity)
          {
+            var bitDisplay = hasExplicitBit
+               ? resolvedBit.ToString(CultureInfo.InvariantCulture)
+               : FormatConstantValue(field.ConstantValue);
+
             diagnostics.Add(
                BitIndexExceedsCapacity.Id,
                fieldLocation,
                enumSymbol.Name,
                field.Name,
-               resolvedBit.ToString(CultureInfo.InvariantCulture),
+               bitDisplay,
                explicitCapacity.ToString(CultureInfo.InvariantCulture));
             hasError = true;
             continue;
@@ -250,7 +263,7 @@ public sealed partial class PermissionSetGenerator
             ? DeriveDefaultScopeName(field.Name)
             : explicitName!;
 
-         var scopeName = normalizedPrefix is not null && !baseScopeName.StartsWith(normalizedPrefix + ":", StringComparison.Ordinal)
+         var scopeName = normalizedPrefix is not null && !baseScopeName.StartsWith(normalizedPrefix + ":", StringComparison.OrdinalIgnoreCase)
             ? normalizedPrefix + ":" + baseScopeName
             : baseScopeName;
 
@@ -283,7 +296,7 @@ public sealed partial class PermissionSetGenerator
                fieldLocation,
                enumSymbol.Name,
                field.Name,
-               ConvertToInt64(field.ConstantValue).ToString(CultureInfo.InvariantCulture),
+               FormatConstantValue(field.ConstantValue),
                existingMemberForValue);
             hasError = true;
             continue;
@@ -609,7 +622,7 @@ public sealed partial class PermissionSetGenerator
       PermissionMemberSpec[] members,
       BitMask512Spec allMask)
    {
-      var map = new Dictionary<string, BitMask512Spec>(StringComparer.Ordinal)
+      var map = new Dictionary<string, BitMask512Spec>(StringComparer.OrdinalIgnoreCase)
       {
          ["*"] = allMask
       };
@@ -946,7 +959,10 @@ public sealed partial class PermissionSetGenerator
          "TryParse",
          "Equals",
          "GetHashCode",
-         "GetType"
+         "GetType",
+         "Finalize",
+         "MemberwiseClone",
+         "ReferenceEquals"
       };
 
       if (bitWidth == 512)
@@ -1155,23 +1171,131 @@ public sealed partial class PermissionSetGenerator
 
    private static string[] ExtractStringArray(TypedConstant constant)
    {
-      if (constant.Kind != TypedConstantKind.Array || constant.IsNull)
+      if (constant.Kind != TypedConstantKind.Array || constant.IsNull || constant.Values.Length == 0)
       {
          return [];
       }
 
-      var list = new List<string>(constant.Values.Length);
+      var result = new string[constant.Values.Length];
 
       for (var i = 0; i < constant.Values.Length; i++)
       {
-         if (constant.Values[i].Value is string s && !string.IsNullOrWhiteSpace(s))
-         {
-            list.Add(s.Trim());
-         }
+         result[i] = constant.Values[i].Value is string s ? s.Trim() : string.Empty;
       }
 
-      return list.ToArray();
+      return result;
    }
+
+   private static string FormatConstantValue(object? constantValue)
+      => constantValue is ulong ul
+         ? ul.ToString(CultureInfo.InvariantCulture)
+         : ConvertToInt64(constantValue).ToString(CultureInfo.InvariantCulture);
+
+   private static string BuildDefaultBaseName(INamedTypeSymbol enumSymbol)
+   {
+      if (enumSymbol.ContainingType is null)
+      {
+         return enumSymbol.Name;
+      }
+
+      var containers = new List<string>(2);
+      var container = enumSymbol.ContainingType;
+
+      while (container is not null)
+      {
+         containers.Add(container.Name);
+         container = container.ContainingType;
+      }
+
+      var sb = new StringBuilder();
+
+      for (var i = containers.Count - 1; i >= 0; i--)
+      {
+         sb.Append(containers[i]);
+      }
+
+      sb.Append(enumSymbol.Name);
+      return sb.ToString();
+   }
+
+   private static string DeriveCompanionBaseName(string maskTypeName)
+      => maskTypeName.Length > 4 && maskTypeName.EndsWith("Mask", StringComparison.Ordinal)
+         ? maskTypeName.Substring(0, maskTypeName.Length - 4)
+         : maskTypeName;
+
+   private static bool IsValidMaskTypeName(string typeName)
+      => SyntaxFacts.IsValidIdentifier(typeName)
+         && SyntaxFacts.GetKeywordKind(typeName) == SyntaxKind.None
+         && !IsContextualTypeKeyword(typeName);
+
+   private static bool IsContextualTypeKeyword(string identifier)
+      => identifier is "file" or "var" or "nint" or "nuint" or "scoped" or "dynamic" or "notnull" or "unmanaged";
+
+   private static bool HasTypeNameCollision(
+      INamedTypeSymbol enumSymbol,
+      string maskTypeName,
+      string catalogTypeName,
+      string extensionsTypeName,
+      string converterTypeName,
+      bool generateCatalog,
+      bool generateJsonConverter)
+   {
+      if ((generateCatalog && string.Equals(maskTypeName, catalogTypeName, StringComparison.Ordinal))
+         || string.Equals(maskTypeName, extensionsTypeName, StringComparison.Ordinal)
+         || (generateJsonConverter && string.Equals(maskTypeName, converterTypeName, StringComparison.Ordinal))
+         || (generateCatalog && string.Equals(catalogTypeName, extensionsTypeName, StringComparison.Ordinal))
+         || (generateCatalog && generateJsonConverter && string.Equals(catalogTypeName, converterTypeName, StringComparison.Ordinal))
+         || (generateJsonConverter && string.Equals(extensionsTypeName, converterTypeName, StringComparison.Ordinal)))
+      {
+         return true;
+      }
+
+      if (enumSymbol.ContainingType is null)
+      {
+         return MatchesAnyGeneratedTypeName(
+            enumSymbol.Name,
+            maskTypeName,
+            catalogTypeName,
+            extensionsTypeName,
+            converterTypeName,
+            generateCatalog,
+            generateJsonConverter);
+      }
+
+      var container = enumSymbol.ContainingType;
+
+      while (container is not null)
+      {
+         if (MatchesAnyGeneratedTypeName(
+            container.Name,
+            maskTypeName,
+            catalogTypeName,
+            extensionsTypeName,
+            converterTypeName,
+            generateCatalog,
+            generateJsonConverter))
+         {
+            return true;
+         }
+
+         container = container.ContainingType;
+      }
+
+      return false;
+   }
+
+   private static bool MatchesAnyGeneratedTypeName(
+      string existingName,
+      string maskTypeName,
+      string catalogTypeName,
+      string extensionsTypeName,
+      string converterTypeName,
+      bool generateCatalog,
+      bool generateJsonConverter)
+      => string.Equals(existingName, maskTypeName, StringComparison.Ordinal)
+         || string.Equals(existingName, extensionsTypeName, StringComparison.Ordinal)
+         || (generateCatalog && string.Equals(existingName, catalogTypeName, StringComparison.Ordinal))
+         || (generateJsonConverter && string.Equals(existingName, converterTypeName, StringComparison.Ordinal));
 
    private static long ConvertToInt64(object? constantValue)
       => constantValue switch
@@ -1238,6 +1362,11 @@ public sealed partial class PermissionSetGenerator
          {
             sb.Append(ch);
          }
+      }
+
+      while (sb.Length > 0 && sb[sb.Length - 1] == ':')
+      {
+         sb.Length--;
       }
 
       return sb.ToString();
