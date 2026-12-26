@@ -165,6 +165,7 @@ public sealed class ScopedPermissionEvaluator<TMask> : IScopedPermissionEvaluato
          .Union(request.DirectDenies);
 
       var effectiveMfaVerifiedAt = request.MfaVerifiedAtUtc;
+      DateTimeOffset? effectiveMfaElevationExpiresAt = null;
 
       if (request.ResolveSubjectDirectoryPermissions
          && (request.RequireMfa || request.MaxMfaAge.HasValue)
@@ -178,9 +179,14 @@ public sealed class ScopedPermissionEvaluator<TMask> : IScopedPermissionEvaluato
             scopeHierarchy,
             ct).ConfigureAwait(false);
 
-         if (grant is not null && (!effectiveMfaVerifiedAt.HasValue || grant.VerifiedAtUtc > effectiveMfaVerifiedAt.Value))
+         var now = _policyEngine.TimeProvider.GetUtcNow();
+
+         if (grant is not null
+            && grant.IsApplicableTo(request.SubjectId, request.TenantId, request.SessionId, scopeHierarchy, now)
+            && (!effectiveMfaVerifiedAt.HasValue || grant.VerifiedAtUtc > effectiveMfaVerifiedAt.Value))
          {
             effectiveMfaVerifiedAt = grant.VerifiedAtUtc;
+            effectiveMfaElevationExpiresAt = grant.ExpiresAtUtc;
          }
       }
 
@@ -200,6 +206,7 @@ public sealed class ScopedPermissionEvaluator<TMask> : IScopedPermissionEvaluato
          RequireMfa = request.RequireMfa,
          MaxMfaAge = request.MaxMfaAge,
          MfaVerifiedAtUtc = effectiveMfaVerifiedAt,
+         MfaElevationExpiresAtUtc = effectiveMfaElevationExpiresAt,
          Resource = request.Resource,
          Action = request.Action
       };

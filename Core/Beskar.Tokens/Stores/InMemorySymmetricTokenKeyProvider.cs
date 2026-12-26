@@ -133,7 +133,7 @@ public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvid
             _keys[keyId] = new SymmetricKeySlot(cloned, expiresAtUtc, isRevoked: false);
             stored = true;
 
-            if (makeActive || _activeKeyId is null)
+            if (makeActive)
             {
                _activeKeyId = keyId;
             }

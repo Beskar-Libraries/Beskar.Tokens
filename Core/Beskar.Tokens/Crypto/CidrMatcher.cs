@@ -112,7 +112,9 @@ internal static class CidrMatcher
          ipPart = rule[..slash];
          var maskPart = rule[(slash + 1)..];
 
-         if (!int.TryParse(maskPart, NumberStyles.None, CultureInfo.InvariantCulture, out prefixLength))
+         if (maskPart.IsEmpty
+            || (maskPart.Length > 1 && maskPart[0] == '0')
+            || !int.TryParse(maskPart, NumberStyles.None, CultureInfo.InvariantCulture, out prefixLength))
          {
             return false;
          }
@@ -166,12 +168,56 @@ internal static class CidrMatcher
          return false;
       }
 
-      if (input.IndexOf(':') < 0 && !IsCanonicalIpv4DottedQuad(input))
+      if (input.IndexOf(':') < 0)
+      {
+         if (!IsCanonicalIpv4DottedQuad(input))
+         {
+            return false;
+         }
+
+         return IPAddress.TryParse(input, out address!) && address.AddressFamily == AddressFamily.InterNetwork;
+      }
+
+      if (!IsCanonicalIpv6LiteralChars(input))
       {
          return false;
       }
 
-      return IPAddress.TryParse(input, out address!);
+      var dotIdx = input.IndexOf('.');
+
+      if (dotIdx >= 0)
+      {
+         var lastColon = input.LastIndexOf(':');
+
+         if (lastColon < 0 || !IsCanonicalIpv4DottedQuad(input[(lastColon + 1)..]))
+         {
+            return false;
+         }
+      }
+
+      return IPAddress.TryParse(input, out address!)
+         && address.AddressFamily == AddressFamily.InterNetworkV6
+         && address.ScopeId == 0;
+   }
+
+   private static bool IsCanonicalIpv6LiteralChars(ReadOnlySpan<char> input)
+   {
+      for (var i = 0; i < input.Length; i++)
+      {
+         var ch = input[i];
+         var valid = (uint)(ch - '0') <= 9u
+            || (uint)(ch - 'a') <= 5u
+            || (uint)(ch - 'A') <= 5u
+            || ch == ':'
+            || ch == '.';
+
+         if (!valid)
+         {
+            return false;
+         }
+      }
+
+      return true;
    }
 
    private static bool IsCanonicalIpv4DottedQuad(ReadOnlySpan<char> input)

@@ -40,6 +40,9 @@ public sealed class PermissionPolicyEngine<TMask>
    /// <summary>Gets the underlying compile-time permission catalog.</summary>
    public IPermissionCatalog<TMask> Catalog => _catalog;
 
+   /// <summary>Gets the clock used for time-sensitive policy evaluation.</summary>
+   public TimeProvider TimeProvider => _timeProvider;
+
    /// <summary>Computes the effective permission mask after optional implication expansion, explicit denies, and scope attenuation.</summary>
    [MethodImpl(MethodImplOptions.AggressiveInlining)]
    public TMask ComputeEffectiveMask(
@@ -93,13 +96,27 @@ public sealed class PermissionPolicyEngine<TMask>
       var now = _timeProvider.GetUtcNow();
       var result = EvaluateCore(in request, now);
 
-      if (result.IsAllowed && !condition.IsSatisfied(in request, result.EffectiveMask, context))
+      if (result.IsAllowed)
       {
-         result = result with
+         bool satisfied;
+
+         try
          {
-            IsAllowed = false,
-            DenyReason = PermissionDenyReason.ConditionFailed
-         };
+            satisfied = condition.IsSatisfied(in request, result.EffectiveMask, context);
+         }
+         catch (Exception)
+         {
+            satisfied = false;
+         }
+
+         if (!satisfied)
+         {
+            result = result with
+            {
+               IsAllowed = false,
+               DenyReason = PermissionDenyReason.ConditionFailed
+            };
+         }
       }
 
       if (_hasAuditObserver && (!result.IsAllowed || _auditAllowedChecks))
@@ -169,6 +186,18 @@ public sealed class PermissionPolicyEngine<TMask>
          }
 
          if (request.MfaVerifiedAtUtc.Value > now && request.MfaVerifiedAtUtc.Value - now > MaxFutureMfaClockSkew)
+         {
+            return new(
+               IsAllowed: false,
+               DenyReason: PermissionDenyReason.MfaExpired,
+               EffectiveMask: effective,
+               MissingMask: TMask.Empty,
+               DeniedByExplicitDenyMask: TMask.Empty,
+               AttenuatedByScopeMask: TMask.Empty,
+               EvaluatedAtUtc: now);
+         }
+
+         if (request.MfaElevationExpiresAtUtc.HasValue && request.MfaElevationExpiresAtUtc.Value <= now)
          {
             return new(
                IsAllowed: false,
@@ -311,6 +340,18 @@ public sealed class PermissionPolicyEngine<TMask>
 
          case PermissionCheckMode.None:
          {
+            if (request.RequiredMask.IsEmpty)
+            {
+               return new(
+                  IsAllowed: false,
+                  DenyReason: PermissionDenyReason.MissingPermissions,
+                  EffectiveMask: effective,
+                  MissingMask: TMask.Empty,
+                  DeniedByExplicitDenyMask: TMask.Empty,
+                  AttenuatedByScopeMask: TMask.Empty,
+                  EvaluatedAtUtc: now);
+            }
+
             var forbiddenPresent = effective.Intersect(request.RequiredMask);
 
             if (forbiddenPresent.IsEmpty)

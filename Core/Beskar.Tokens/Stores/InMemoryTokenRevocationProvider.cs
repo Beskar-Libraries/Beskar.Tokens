@@ -111,25 +111,34 @@ public sealed class InMemoryTokenRevocationProvider : ITokenRevocationProvider
          }
       }
 
-      if (Volatile.Read(ref _hasEntries) == 0)
+      if (Volatile.Read(ref _hasEntries) != 0)
       {
-         return false;
+         var lookup = _revokedTicks.GetAlternateLookup<ReadOnlySpan<char>>();
+
+         if (lookup.TryGetValue(tokenId, out var expTicks))
+         {
+            if (expTicks <= nowTicks)
+            {
+               _revokedTicks.TryRemove(new KeyValuePair<string, long>(new string(tokenId), expTicks));
+               return false;
+            }
+
+            return true;
+         }
       }
 
-      var lookup = _revokedTicks.GetAlternateLookup<ReadOnlySpan<char>>();
-
-      if (!lookup.TryGetValue(tokenId, out var expTicks))
+      if (_failClosedOnActiveEviction)
       {
-         return false;
+         Interlocked.MemoryBarrier();
+         var postMissWatermark = Volatile.Read(ref _activeEvictionWatermarkTicks);
+
+         if (postMissWatermark > 0 && nowTicks < postMissWatermark)
+         {
+            return true;
+         }
       }
 
-      if (expTicks <= nowTicks)
-      {
-         _revokedTicks.TryRemove(new KeyValuePair<string, long>(new string(tokenId), expTicks));
-         return false;
-      }
-
-      return true;
+      return false;
    }
 
    private void TryPruneExpired(long nowTicks)
@@ -165,7 +174,8 @@ public sealed class InMemoryTokenRevocationProvider : ITokenRevocationProvider
             return;
          }
 
-         var targetEvictions = Math.Max(1, _maxEntries / 8);
+         var overshoot = Math.Max(0, _revokedTicks.Count - _maxEntries + 1);
+         var targetEvictions = Math.Max(overshoot, Math.Max(1, _maxEntries / 8));
          var snapshot = new List<KeyValuePair<string, long>>(_revokedTicks.Count);
 
          foreach (var pair in _revokedTicks)

@@ -72,7 +72,7 @@ public sealed class InMemoryPasswordPepperProvider : IPasswordPepperProvider, ID
             _entries[keyId] = new PepperEntry(copy, IsRevoked: false);
             stored = true;
 
-            if (makeActive || _activeKeyId is null)
+            if (makeActive)
             {
                _activeKeyId = keyId;
             }

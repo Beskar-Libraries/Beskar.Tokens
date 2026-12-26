@@ -978,7 +978,7 @@ public sealed class ActionTokenService : IActionTokenService
       {
          var name = claims[i].Name;
 
-         if (string.IsNullOrWhiteSpace(name))
+         if (string.IsNullOrWhiteSpace(name) || StrictJsonClaimsCodec.HasUnpairedSurrogates(name.AsSpan()))
          {
             return true;
          }

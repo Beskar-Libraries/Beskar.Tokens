@@ -199,7 +199,8 @@ public sealed class PasetoTokenService : IPasetoTokenService
       {
          for (var attempt = 0; attempt < maxAttempts; attempt++)
          {
-            var resolvedAsymKeyId = ResolveAsymmetricKeyId(request.Version, request.KeyId, now);
+            var resolveNow = attempt == 0 ? now : _timeProvider.GetUtcNow();
+            var resolvedAsymKeyId = ResolveAsymmetricKeyId(request.Version, request.KeyId, resolveNow);
 
             if (string.IsNullOrEmpty(resolvedAsymKeyId))
             {
@@ -229,13 +230,13 @@ public sealed class PasetoTokenService : IPasetoTokenService
                if (!signRes.Failed && sigLen == V3SignatureLength)
                {
                   var token = AssemblePasetoToken("v3.public.", payloadBytes, sig96, pubFooterBytes);
-                  EmitAudit(now, TokenAuditAction.PasetoIssued, format, request.Subject, request.TenantId, tokenId, signRes.Success, succeeded: true);
+                  EmitAudit(resolveNow, TokenAuditAction.PasetoIssued, format, request.Subject, request.TenantId, tokenId, signRes.Success, succeeded: true);
                   return new(token);
                }
 
                lastSignError = signRes.Failed ? signRes.Error : TokenError.InvalidSignature();
 
-               if (pinKeyId || lastSignError.Code != TokenErrorCode.KeyNotFound)
+               if (pinKeyId || lastSignError.Code is not (TokenErrorCode.KeyNotFound or TokenErrorCode.KeyRevoked or TokenErrorCode.KeyExpired))
                {
                   return new(lastSignError);
                }
@@ -260,13 +261,13 @@ public sealed class PasetoTokenService : IPasetoTokenService
                if (!signV4Res.Failed && v4SigLen == V4SignatureLength)
                {
                   var v4Token = AssemblePasetoToken("v4.public.", payloadBytes, sig64, pubFooterBytes);
-                  EmitAudit(now, TokenAuditAction.PasetoIssued, format, request.Subject, request.TenantId, tokenId, signV4Res.Success, succeeded: true);
+                  EmitAudit(resolveNow, TokenAuditAction.PasetoIssued, format, request.Subject, request.TenantId, tokenId, signV4Res.Success, succeeded: true);
                   return new(v4Token);
                }
 
                lastSignError = signV4Res.Failed ? signV4Res.Error : TokenError.InvalidSignature();
 
-               if (pinKeyId || lastSignError.Code != TokenErrorCode.KeyNotFound)
+               if (pinKeyId || lastSignError.Code is not (TokenErrorCode.KeyNotFound or TokenErrorCode.KeyRevoked or TokenErrorCode.KeyExpired))
                {
                   return new(lastSignError);
                }
@@ -763,12 +764,20 @@ public sealed class PasetoTokenService : IPasetoTokenService
       {
          var paeLen = PasetoPae.ComputeLength(V4PublicHeader, messageBytes, footerBytes, implicitAssertion);
          using var paeOwner = SpanOwner<byte>.Allocate(paeLen);
-         PasetoPae.Encode(paeOwner.Span, V4PublicHeader, messageBytes, footerBytes, implicitAssertion);
 
-         verifyRes = _asymmetricKeyProvider.TryVerifyPasetoV4Public(
-            footerKeyId.AsSpan(),
-            paeOwner.Span,
-            sigBytes);
+         try
+         {
+            PasetoPae.Encode(paeOwner.Span, V4PublicHeader, messageBytes, footerBytes, implicitAssertion);
+
+            verifyRes = _asymmetricKeyProvider.TryVerifyPasetoV4Public(
+               footerKeyId.AsSpan(),
+               paeOwner.Span,
+               sigBytes);
+         }
+         finally
+         {
+            CryptographicOperations.ZeroMemory(paeOwner.Span);
+         }
       }
 
       if (verifyRes.Failed)
@@ -962,7 +971,7 @@ public sealed class PasetoTokenService : IPasetoTokenService
             }
          }
       }
-      catch (JsonException)
+      catch (Exception ex) when (ex is JsonException or InvalidOperationException)
       {
          return new(TokenError.Create(TokenErrorCode.InvalidPayload, "PASETO payload JSON is malformed."));
       }
@@ -1242,7 +1251,7 @@ public sealed class PasetoTokenService : IPasetoTokenService
 
          return true;
       }
-      catch (JsonException)
+      catch (Exception ex) when (ex is JsonException or InvalidOperationException)
       {
          return false;
       }
@@ -1259,7 +1268,7 @@ public sealed class PasetoTokenService : IPasetoTokenService
       {
          var name = claims[i].Name;
 
-         if (string.IsNullOrWhiteSpace(name))
+         if (string.IsNullOrWhiteSpace(name) || StrictJsonClaimsCodec.HasUnpairedSurrogates(name.AsSpan()))
          {
             return true;
          }

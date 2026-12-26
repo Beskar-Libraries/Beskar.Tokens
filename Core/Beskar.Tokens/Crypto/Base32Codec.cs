@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+
 namespace Beskar.Tokens.Crypto;
 
 /// <summary>
@@ -101,86 +103,92 @@ public static class Base32Codec
       var outIdx = 0;
       var paddingCount = 0;
       var dataChars = 0;
+      var succeeded = false;
 
-      for (var i = 0; i < input.Length; i++)
+      try
       {
-         var ch = input[i];
-
-         if (allowSeparators && (ch == ' ' || ch == '-'))
+         for (var i = 0; i < input.Length; i++)
          {
-            continue;
+            var ch = input[i];
+
+            if (allowSeparators && (ch == ' ' || ch == '-'))
+            {
+               continue;
+            }
+
+            if (ch == '=')
+            {
+               paddingCount++;
+               continue;
+            }
+
+            if (paddingCount > 0)
+            {
+               return false;
+            }
+
+            var val = DecodeChar(ch);
+
+            if (val < 0)
+            {
+               return false;
+            }
+
+            dataChars++;
+            bitBuffer = (bitBuffer << 5) | val;
+            bitsLeft += 5;
+
+            if (bitsLeft >= 8)
+            {
+               bitsLeft -= 8;
+
+               if (outIdx >= destination.Length)
+               {
+                  return false;
+               }
+
+               destination[outIdx++] = (byte)((bitBuffer >> bitsLeft) & 0xFF);
+            }
          }
 
-         if (ch == '=')
+         var rem = dataChars & 7;
+
+         if (rem is 1 or 3 or 6)
          {
-            paddingCount++;
-            continue;
+            return false;
          }
 
          if (paddingCount > 0)
          {
-            bytesWritten = 0;
-            return false;
-         }
+            var expectedPadding = rem == 0 ? 0 : 8 - rem;
 
-         var val = DecodeChar(ch);
-
-         if (val < 0)
-         {
-            bytesWritten = 0;
-            return false;
-         }
-
-         dataChars++;
-         bitBuffer = (bitBuffer << 5) | val;
-         bitsLeft += 5;
-
-         if (bitsLeft >= 8)
-         {
-            bitsLeft -= 8;
-
-            if (outIdx >= destination.Length)
+            if (dataChars == 0 || paddingCount != expectedPadding)
             {
-               bytesWritten = 0;
                return false;
             }
-
-            destination[outIdx++] = (byte)((bitBuffer >> bitsLeft) & 0xFF);
          }
-      }
 
-      var rem = dataChars & 7;
-
-      if (rem is 1 or 3 or 6)
-      {
-         bytesWritten = 0;
-         return false;
-      }
-
-      if (paddingCount > 0)
-      {
-         var expectedPadding = rem == 0 ? 0 : 8 - rem;
-
-         if (dataChars == 0 || paddingCount != expectedPadding)
+         if (bitsLeft > 0)
          {
-            bytesWritten = 0;
-            return false;
-         }
-      }
+            var mask = (1 << bitsLeft) - 1;
 
-      if (bitsLeft > 0)
+            if ((bitBuffer & mask) != 0)
+            {
+               return false;
+            }
+         }
+
+         bytesWritten = outIdx;
+         succeeded = true;
+         return true;
+      }
+      finally
       {
-         var mask = (1 << bitsLeft) - 1;
-
-         if ((bitBuffer & mask) != 0)
+         if (!succeeded && outIdx > 0)
          {
-            bytesWritten = 0;
-            return false;
+            CryptographicOperations.ZeroMemory(destination[..outIdx]);
          }
       }
-
-      bytesWritten = outIdx;
-      return true;
    }
 
    private static int DecodeChar(char ch)

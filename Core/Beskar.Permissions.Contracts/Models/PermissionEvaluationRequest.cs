@@ -53,6 +53,9 @@ public readonly record struct PermissionEvaluationRequest<TMask>
    /// <summary>Gets or sets the UTC timestamp when the caller last completed MFA.</summary>
    public DateTimeOffset? MfaVerifiedAtUtc { get; init; }
 
+   /// <summary>Gets or sets the optional UTC expiration timestamp of the step-up MFA elevation supplying <see cref="MfaVerifiedAtUtc"/>.</summary>
+   public DateTimeOffset? MfaElevationExpiresAtUtc { get; init; }
+
    /// <summary>Gets or sets an optional resource label for audit reporting.</summary>
    public string? Resource { get; init; }
 

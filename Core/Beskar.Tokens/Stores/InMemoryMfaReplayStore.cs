@@ -110,12 +110,26 @@ public sealed class InMemoryMfaReplayStore : IMfaReplayStore
             return false;
          }
 
+         if (state.LastTimeStep != long.MinValue && state.LastTimeStepExpiresAtTicks <= nowTicks)
+         {
+            state.LastTimeStep = long.MinValue;
+            state.LastTimeStepExpiresAtTicks = 0;
+         }
+
+         if (state.ExpiresAtTicks > 0 && state.ExpiresAtTicks <= nowTicks)
+         {
+            state.ExpiresAtTicks = 0;
+            state.FailedAttempts = 0;
+            state.LockoutUntilTicks = 0;
+         }
+
          if (timeStep <= state.LastTimeStep)
          {
             return false;
          }
 
          state.LastTimeStep = timeStep;
+         state.LastTimeStepExpiresAtTicks = Math.Max(state.LastTimeStepExpiresAtTicks, expTicks);
          state.ExpiresAtTicks = Math.Max(state.ExpiresAtTicks, expTicks);
          state.FailedAttempts = 0;
          state.LockoutUntilTicks = 0;
@@ -280,6 +294,8 @@ public sealed class InMemoryMfaReplayStore : IMfaReplayStore
    private sealed class MfaSubjectState(long lastTimeStep)
    {
       public long LastTimeStep { get; set; } = lastTimeStep;
+
+      public long LastTimeStepExpiresAtTicks { get; set; }
 
       public int FailedAttempts { get; set; }
 

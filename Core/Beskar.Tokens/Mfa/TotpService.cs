@@ -785,14 +785,13 @@ public sealed class TotpService : ITotpService
       }
 
       var trimmedSecret = secretBase32.Trim();
-      var maxDecoded = Base32Codec.GetMaxDecodedLength(trimmedSecret.Length);
 
-      if (maxDecoded is <= 0 or > 128)
+      if (trimmedSecret.Length is 0 or > 208)
       {
          throw new ArgumentException("Base32 TOTP secret is empty or oversized.", nameof(secretBase32));
       }
 
-      Span<byte> scratch = stackalloc byte[maxDecoded];
+      Span<byte> scratch = stackalloc byte[128];
       string canonicalSecret;
 
       try

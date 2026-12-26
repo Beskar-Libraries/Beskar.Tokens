@@ -178,7 +178,7 @@ public sealed class InMemoryApiKeyStore : IApiKeyStore
             return ValueTask.FromResult(false);
          }
 
-         if (existing.Status == ApiKeyStatus.Revoked || existing.RevokedAtUtc.HasValue)
+         if (existing.Status is not (ApiKeyStatus.Active or ApiKeyStatus.Rotating) || existing.RevokedAtUtc.HasValue)
          {
             return ValueTask.FromResult(false);
          }
@@ -219,7 +219,7 @@ public sealed class InMemoryApiKeyStore : IApiKeyStore
             return ValueTask.FromResult(false);
          }
 
-         if (existing.Status == ApiKeyStatus.Revoked || existing.RevokedAtUtc.HasValue)
+         if (existing.Status is not (ApiKeyStatus.Active or ApiKeyStatus.Rotating) || existing.RevokedAtUtc.HasValue)
          {
             return ValueTask.FromResult(false);
          }

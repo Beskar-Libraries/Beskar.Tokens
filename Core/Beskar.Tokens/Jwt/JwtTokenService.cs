@@ -172,7 +172,8 @@ public sealed class JwtTokenService : IJwtTokenService
 
          for (var attempt = 0; attempt < maxAttempts; attempt++)
          {
-            resolvedKeyId = ResolveAsymmetricKeyIdForHeader(request.Algorithm, request.KeyId, now);
+            var resolveNow = attempt == 0 ? now : _timeProvider.GetUtcNow();
+            resolvedKeyId = ResolveAsymmetricKeyIdForHeader(request.Algorithm, request.KeyId, resolveNow);
 
             if (string.IsNullOrEmpty(resolvedKeyId))
             {
@@ -185,7 +186,7 @@ public sealed class JwtTokenService : IJwtTokenService
                payloadBytes,
                isSymmetric: false,
                symKey: default,
-               now,
+               resolveNow,
                tokenId);
 
             if (!signed.Failed)
@@ -195,7 +196,7 @@ public sealed class JwtTokenService : IJwtTokenService
 
             lastError = signed.Error;
 
-            if (pinKeyId || signed.Error.Code != TokenErrorCode.KeyNotFound)
+            if (pinKeyId || signed.Error.Code is not (TokenErrorCode.KeyNotFound or TokenErrorCode.KeyRevoked or TokenErrorCode.KeyExpired))
             {
                return signed;
             }
@@ -301,12 +302,19 @@ public sealed class JwtTokenService : IJwtTokenService
 
       using var headerOwner = SpanOwner<byte>.Allocate(decodedLen);
 
-      if (!StrictBase64Url.TryDecodeFromChars(headerSegment, headerOwner.Span, out var headerBytesLen))
+      try
       {
-         return new(TokenError.Create(TokenErrorCode.InvalidHeader, "JWT header is not valid canonical Base64Url."));
-      }
+         if (!StrictBase64Url.TryDecodeFromChars(headerSegment, headerOwner.Span, out var headerBytesLen))
+         {
+            return new(TokenError.Create(TokenErrorCode.InvalidHeader, "JWT header is not valid canonical Base64Url."));
+         }
 
-      return ParseHeaderJson(headerOwner.Span[..headerBytesLen]);
+         return ParseHeaderJson(headerOwner.Span[..headerBytesLen]);
+      }
+      finally
+      {
+         CryptographicOperations.ZeroMemory(headerOwner.Span);
+      }
    }
 
    /// <inheritdoc />
@@ -330,16 +338,26 @@ public sealed class JwtTokenService : IJwtTokenService
          return new(err);
       }
 
-      using var headerOwner = SpanOwner<byte>.Allocate(headerDecodedLen);
+      Result<JwtHeader, TokenError> headerResult;
 
-      if (!StrictBase64Url.TryDecodeFromChars(headerSegment, headerOwner.Span, out var headerByteLen))
+      using (var headerOwner = SpanOwner<byte>.Allocate(headerDecodedLen))
       {
-         var err = TokenError.Create(TokenErrorCode.InvalidHeader, "JWT header is not valid canonical Base64Url.");
-         EmitAudit(now, TokenAuditAction.JwtValidationFailed, null, null, null, null, succeeded: false, err.Code, err.Message);
-         return new(err);
-      }
+         try
+         {
+            if (!StrictBase64Url.TryDecodeFromChars(headerSegment, headerOwner.Span, out var headerByteLen))
+            {
+               var err = TokenError.Create(TokenErrorCode.InvalidHeader, "JWT header is not valid canonical Base64Url.");
+               EmitAudit(now, TokenAuditAction.JwtValidationFailed, null, null, null, null, succeeded: false, err.Code, err.Message);
+               return new(err);
+            }
 
-      var headerResult = ParseHeaderJson(headerOwner.Span[..headerByteLen]);
+            headerResult = ParseHeaderJson(headerOwner.Span[..headerByteLen]);
+         }
+         finally
+         {
+            CryptographicOperations.ZeroMemory(headerOwner.Span);
+         }
+      }
 
       if (headerResult.Failed)
       {
@@ -394,9 +412,16 @@ public sealed class JwtTokenService : IJwtTokenService
 
          using var signingInputOwner = SpanOwner<byte>.Allocate(signingInputChars.Length);
          var signingInputBytes = signingInputOwner.Span;
-         Encoding.ASCII.GetBytes(signingInputChars, signingInputBytes);
 
-         verifyRes = VerifySignature(header, signingInputBytes, signatureBytes[..sigWritten]);
+         try
+         {
+            Encoding.ASCII.GetBytes(signingInputChars, signingInputBytes);
+            verifyRes = VerifySignature(header, signingInputBytes, signatureBytes[..sigWritten]);
+         }
+         finally
+         {
+            CryptographicOperations.ZeroMemory(signingInputBytes);
+         }
       }
       finally
       {
@@ -868,7 +893,7 @@ public sealed class JwtTokenService : IJwtTokenService
             }
          }
       }
-      catch (JsonException)
+      catch (Exception ex) when (ex is JsonException or InvalidOperationException)
       {
          return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWT payload JSON is malformed."));
       }
@@ -1049,7 +1074,7 @@ public sealed class JwtTokenService : IJwtTokenService
             }
          }
       }
-      catch (JsonException)
+      catch (Exception ex) when (ex is JsonException or InvalidOperationException)
       {
          return new(TokenError.Create(TokenErrorCode.InvalidHeader, "JWT header JSON is malformed."));
       }
@@ -1287,7 +1312,7 @@ public sealed class JwtTokenService : IJwtTokenService
       {
          var name = claims[i].Name;
 
-         if (string.IsNullOrWhiteSpace(name))
+         if (string.IsNullOrWhiteSpace(name) || StrictJsonClaimsCodec.HasUnpairedSurrogates(name.AsSpan()))
          {
             return true;
          }

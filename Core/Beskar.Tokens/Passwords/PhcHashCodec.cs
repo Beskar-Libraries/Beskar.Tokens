@@ -238,7 +238,11 @@ internal static class PhcHashCodec
          }
       }
 
-      if (!hasM || !hasT || !hasP)
+      if (!hasM || !hasT || !hasP
+         || memoryKiB < 8
+         || iterations < 1
+         || parallelism < 1
+         || memoryKiB < 8L * parallelism)
       {
          return false;
       }

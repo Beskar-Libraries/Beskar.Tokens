@@ -154,7 +154,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       ValidateKeyId(keyId);
       ValidateOptionalLifetime(lifetime);
 
-      var hasPrivateKey = HasPrivatePemHeader(pem);
+      var hasPrivateKey = InspectPemKeyBlock(pem, PemKeyFamily.Ecdsa);
       var ecdsa = ECDsa.Create();
       var committed = false;
 
@@ -197,7 +197,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       ValidateKeyId(keyId);
       ValidateOptionalLifetime(lifetime);
 
-      var hasPrivateKey = HasPrivatePemHeader(pem);
+      var hasPrivateKey = InspectPemKeyBlock(pem, PemKeyFamily.Rsa);
       var rsa = RSA.Create();
       var committed = false;
 
@@ -470,7 +470,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       ValidateOptionalLifetime(lifetime);
       EnsureMLDsaSupported();
 
-      var hasPrivateKey = HasPrivatePemHeader(pem);
+      var hasPrivateKey = InspectPemKeyBlock(pem, PemKeyFamily.MLDsa);
       var mldsa = MLDsa.ImportFromPem(pem);
       var committed = false;
 
@@ -693,7 +693,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             _gate.ExitWriteLock();
          }
       }
-      catch (JsonException)
+      catch (Exception ex) when (ex is JsonException or InvalidOperationException)
       {
          return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWKS JSON is malformed."));
       }
@@ -1626,31 +1626,79 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          : now.Add(lifetime.Value);
    }
 
-   private static bool HasPrivatePemHeader(ReadOnlySpan<char> pem)
+   private static bool InspectPemKeyBlock(ReadOnlySpan<char> pem, PemKeyFamily family)
    {
       var remaining = pem;
+      var privateBlocks = 0;
+      var publicBlocks = 0;
 
       while (PemEncoding.TryFind(remaining, out var fields))
       {
          var label = remaining[fields.Label];
 
-         if (label.SequenceEqual("PRIVATE KEY")
-            || label.SequenceEqual("EC PRIVATE KEY")
-            || label.SequenceEqual("RSA PRIVATE KEY")
-            || label.SequenceEqual("ENCRYPTED PRIVATE KEY"))
-         {
-            return true;
-         }
+         var isGenericPrivate = label.SequenceEqual("PRIVATE KEY") || label.SequenceEqual("ENCRYPTED PRIVATE KEY");
+         var isEcPrivate = label.SequenceEqual("EC PRIVATE KEY");
+         var isRsaPrivate = label.SequenceEqual("RSA PRIVATE KEY");
+         var isSpkiPublic = label.SequenceEqual("PUBLIC KEY");
+         var isRsaPublic = label.SequenceEqual("RSA PUBLIC KEY");
 
-         if (label.SequenceEqual("PUBLIC KEY") || label.SequenceEqual("RSA PUBLIC KEY"))
+         if (isGenericPrivate)
          {
-            return false;
+            privateBlocks++;
+         }
+         else if (isEcPrivate)
+         {
+            if (family != PemKeyFamily.Ecdsa)
+            {
+               throw new ArgumentException("PEM contains an EC PRIVATE KEY block which is incompatible with the requested algorithm.", nameof(pem));
+            }
+
+            privateBlocks++;
+         }
+         else if (isRsaPrivate)
+         {
+            if (family != PemKeyFamily.Rsa)
+            {
+               throw new ArgumentException("PEM contains an RSA PRIVATE KEY block which is incompatible with the requested algorithm.", nameof(pem));
+            }
+
+            privateBlocks++;
+         }
+         else if (isSpkiPublic)
+         {
+            publicBlocks++;
+         }
+         else if (isRsaPublic)
+         {
+            if (family != PemKeyFamily.Rsa)
+            {
+               throw new ArgumentException("PEM contains an RSA PUBLIC KEY block which is incompatible with the requested algorithm.", nameof(pem));
+            }
+
+            publicBlocks++;
          }
 
          remaining = remaining[fields.Location.End..];
       }
 
-      return false;
+      if (privateBlocks > 0 && publicBlocks > 0)
+      {
+         throw new ArgumentException("PEM cannot contain both private and public key blocks.", nameof(pem));
+      }
+
+      if (privateBlocks > 1 || publicBlocks > 1)
+      {
+         throw new ArgumentException("PEM cannot contain multiple key blocks.", nameof(pem));
+      }
+
+      return privateBlocks == 1;
+   }
+
+   private enum PemKeyFamily
+   {
+      Ecdsa,
+      Rsa,
+      MLDsa
    }
 
    private static void ValidateKeyId(string keyId)

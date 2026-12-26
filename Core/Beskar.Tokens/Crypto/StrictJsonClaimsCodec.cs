@@ -55,7 +55,7 @@ internal static class StrictJsonClaimsCodec
 
          return !reader.Read();
       }
-      catch (JsonException)
+      catch (Exception ex) when (ex is JsonException or InvalidOperationException)
       {
          return false;
       }
@@ -227,7 +227,37 @@ internal static class StrictJsonClaimsCodec
          return false;
       }
 
+      if (reader.TokenType == JsonTokenType.String)
+      {
+         _ = reader.GetString();
+         return true;
+      }
+
       return true;
+   }
+
+   public static bool HasUnpairedSurrogates(ReadOnlySpan<char> value)
+   {
+      for (var i = 0; i < value.Length; i++)
+      {
+         var ch = value[i];
+
+         if (char.IsHighSurrogate(ch))
+         {
+            if (i + 1 >= value.Length || !char.IsLowSurrogate(value[i + 1]))
+            {
+               return true;
+            }
+
+            i++;
+         }
+         else if (char.IsLowSurrogate(ch))
+         {
+            return true;
+         }
+      }
+
+      return false;
    }
 
    public static bool TryParseJwtNumericDate(ref Utf8JsonReader reader, out DateTimeOffset timestampUtc)

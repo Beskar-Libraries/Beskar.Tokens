@@ -197,7 +197,7 @@ public sealed class ApiKeyService : IApiKeyService
       if (record is null)
       {
          EqualizeUnknownKeyTiming(prefixStr.AsSpan(), envStr.AsSpan(), publicId.AsSpan(), plaintextKey.Span.Slice(secretOffset, secretLength));
-         var err = TokenError.InvalidSignature("API key is invalid or unknown.");
+         var err = TokenError.InvalidSignature("API key verification failed.");
          EmitAudit(now, TokenAuditAction.ApiKeyValidationFailed, null, null, publicId, null, succeeded: false, err.Code, err.Message);
          return new(err);
       }
@@ -230,6 +230,13 @@ public sealed class ApiKeyService : IApiKeyService
       if (record.Status == ApiKeyStatus.Expired || (record.ExpiresAtUtc.HasValue && record.ExpiresAtUtc.Value <= now))
       {
          var err = TokenError.Expired("API key has expired.");
+         EmitAudit(now, TokenAuditAction.ApiKeyValidationFailed, record.OwnerId, record.TenantId, record.PublicId, record.PepperKeyId, succeeded: false, err.Code, err.Message);
+         return new(err);
+      }
+
+      if (record.Status is not (ApiKeyStatus.Active or ApiKeyStatus.Rotating))
+      {
+         var err = TokenError.Revoked("API key is not active.");
          EmitAudit(now, TokenAuditAction.ApiKeyValidationFailed, record.OwnerId, record.TenantId, record.PublicId, record.PepperKeyId, succeeded: false, err.Code, err.Message);
          return new(err);
       }
@@ -601,13 +608,19 @@ public sealed class ApiKeyService : IApiKeyService
       string? parentPublicId,
       DateTimeOffset now)
    {
+      var totalLen = prefix.Length + 1 + envSegment.Length + 1 + _options.PublicIdLength + 1 + _options.SecretLength + ApiKeyParser.ChecksumLength;
+
+      if (totalLen > _options.MaxKeyLength)
+      {
+         return new(TokenError.PayloadTooLarge("Generated API key exceeds configured MaxKeyLength."));
+      }
+
       Span<byte> pepperBuf = stackalloc byte[MaxPepperKeyBytes];
       Span<char> publicIdChars = stackalloc char[_options.PublicIdLength];
       Span<char> secretChars = stackalloc char[_options.SecretLength];
       var salt = new byte[SaltLength];
       var hash = new byte[HashLength];
 
-      var totalLen = prefix.Length + 1 + envSegment.Length + 1 + publicIdChars.Length + 1 + secretChars.Length + ApiKeyParser.ChecksumLength;
       using var fullKeyOwner = SpanOwner<char>.Allocate(totalLen);
       var fullKeySpan = fullKeyOwner.Span;
 
@@ -778,7 +791,7 @@ public sealed class ApiKeyService : IApiKeyService
          if (record.SecretHash.Length != HashLength
             || !CryptographicOperations.FixedTimeEquals(computedHash, record.SecretHash))
          {
-            return new(TokenError.InvalidSignature("API key secret verification failed."));
+            return new(TokenError.InvalidSignature("API key verification failed."));
          }
 
          return new();
