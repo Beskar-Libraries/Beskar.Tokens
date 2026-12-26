@@ -1,9 +1,10 @@
 using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using Beskar.Memory.Results;
 using Beskar.Pipelines.Contracts.Interfaces;
 using Beskar.Pipelines.Contracts.Models;
-using Beskar.Tokens.ApiKeys;
 using Beskar.Tokens.Contracts.Enums;
 using Beskar.Tokens.Contracts.Interfaces;
 using Beskar.Tokens.Contracts.Models;
@@ -20,6 +21,8 @@ public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
    public const string PermissionMaskScopePrefix = "prm:";
 
    private const string StrippedReservedScopeSentinel = "__beskar_reserved_scope_stripped__";
+   private const int MaxApiKeyTokenLength = 4096;
+   private static readonly TimeSpan MaxExpirySafetyMargin = TimeSpan.FromDays(1);
 
    private readonly IJwtTokenService? _jwtService;
    private readonly IPasetoTokenService? _pasetoService;
@@ -79,6 +82,13 @@ public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
       if (lifetime <= TimeSpan.Zero)
       {
          throw new ArgumentException("Principal ExpiresAtUtc must be in the future.", nameof(principal));
+      }
+
+      var maxSafeLifetime = DateTimeOffset.MaxValue - now - MaxExpirySafetyMargin;
+
+      if (maxSafeLifetime > TimeSpan.Zero && lifetime > maxSafeLifetime)
+      {
+         lifetime = maxSafeLifetime;
       }
 
       ExtractScopesAndMask(principal.Scopes.Span, out var scopes, out var prmMask);
@@ -159,7 +169,13 @@ public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
    public bool TryAuthenticate(ReadOnlySpan<char> token, [NotNullWhen(true)] out PipelinePrincipal? principal)
    {
       principal = null;
-      token = token.Trim();
+
+      if (token.IsEmpty || ContainsControlChars(token))
+      {
+         return false;
+      }
+
+      token = TrimAsciiSpaces(token);
 
       if (token.IsEmpty)
       {
@@ -216,7 +232,12 @@ public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
          return true;
       }
 
-      if (_apiKeyService is not null && ApiKeyParser.TryParse(token, out _, out _))
+      if (_apiKeyService is not null
+         && token.Length <= MaxApiKeyTokenLength
+         && !token.StartsWith("v4.", StringComparison.Ordinal)
+         && !token.StartsWith("v3.", StringComparison.Ordinal)
+         && !HasTwoDots(token)
+         && HasApiKeyShape(token))
       {
          var rented = ArrayPool<char>.Shared.Rent(token.Length);
 
@@ -258,14 +279,16 @@ public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
 
             var rec = res.Success.Record;
             var scopes = AppendMaskScopeIfPresent(rec.Scopes, rec.PermissionMask);
+            var trackedScopes = PipelinePrincipalOrigin.CreateTrackedApiKeyScopes(scopes);
+            var trackedTokenId = PipelinePrincipalOrigin.CreateTrackedApiKeyTokenId(rec.PublicId);
             principal = new PipelinePrincipal(
                rec.OwnerId,
                string.IsNullOrEmpty(rec.Name) ? rec.OwnerId : rec.Name,
                rec.TenantId,
                [],
-               scopes,
+               trackedScopes,
                rec.ExpiresAtUtc ?? DateTimeOffset.MaxValue,
-               rec.PublicId);
+               trackedTokenId);
             PipelinePrincipalOrigin.MarkApiKey(principal);
             return true;
          }
@@ -276,7 +299,7 @@ public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
          }
          finally
          {
-            Array.Clear(rented, 0, token.Length);
+            CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(rented.AsSpan(0, token.Length)));
             ArrayPool<char>.Shared.Return(rented);
          }
       }
@@ -295,6 +318,52 @@ public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
 
       var second = span[(first + 1)..].IndexOf('.');
       return second > 0 && span[(first + 1 + second + 1)..].IndexOf('.') < 0;
+   }
+
+   private static bool HasApiKeyShape(ReadOnlySpan<char> span)
+   {
+      var first = span.IndexOf('_');
+
+      if (first <= 0 || first + 2 >= span.Length)
+      {
+         return false;
+      }
+
+      var second = span[(first + 1)..].IndexOf('_');
+      return second > 0 && first + 1 + second + 1 < span.Length;
+   }
+
+   private static bool ContainsControlChars(ReadOnlySpan<char> span)
+   {
+      for (var i = 0; i < span.Length; i++)
+      {
+         var ch = span[i];
+
+         if (ch < 0x20 || ch >= 0x7F)
+         {
+            return true;
+         }
+      }
+
+      return false;
+   }
+
+   private static ReadOnlySpan<char> TrimAsciiSpaces(ReadOnlySpan<char> span)
+   {
+      var left = 0;
+      var right = span.Length;
+
+      while (left < right && span[left] == ' ')
+      {
+         left++;
+      }
+
+      while (right > left && span[right - 1] == ' ')
+      {
+         right--;
+      }
+
+      return span[left..right];
    }
 
    private static void ExtractScopesAndMask(ReadOnlySpan<string> allScopes, out string[] cleanScopes, out string? permissionMask)

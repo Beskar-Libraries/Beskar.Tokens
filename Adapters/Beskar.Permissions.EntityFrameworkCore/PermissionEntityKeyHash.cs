@@ -90,6 +90,60 @@ public static class PermissionEntityKeyHash
       return Compute(MfaElevationTag, hasKind: false, kind: 0, tenantId, subjectId, sessionId, scopeKey);
    }
 
+   internal static string NormalizeRoleNameOrdinalIgnoreCase(string value)
+   {
+      var span = value.AsSpan();
+      var changed = false;
+
+      for (var i = 0; i < span.Length; i++)
+      {
+         var ch = span[i];
+
+         if (NormalizeCharOrdinalIgnoreCase(ch) != ch)
+         {
+            changed = true;
+            break;
+         }
+      }
+
+      if (!changed)
+      {
+         return value;
+      }
+
+      return string.Create(span.Length, value, static (dest, src) =>
+      {
+         for (var i = 0; i < src.Length; i++)
+         {
+            dest[i] = NormalizeCharOrdinalIgnoreCase(src[i]);
+         }
+      });
+   }
+
+   private static char NormalizeCharOrdinalIgnoreCase(char ch)
+   {
+      if ((uint)(ch - 'a') <= ('z' - 'a'))
+      {
+         return (char)(ch - 32);
+      }
+
+      if (ch < 0x80)
+      {
+         return ch;
+      }
+
+      var upper = char.ToUpperInvariant(ch);
+
+      if (upper == ch)
+      {
+         return ch;
+      }
+
+      ReadOnlySpan<char> original = [ch];
+      ReadOnlySpan<char> candidate = [upper];
+      return original.Equals(candidate, StringComparison.OrdinalIgnoreCase) ? upper : ch;
+   }
+
    private static string Compute(byte tag, bool hasKind, byte kind, params ReadOnlySpan<string> parts)
    {
       var totalLen = 1 + (hasKind ? 1 : 0);

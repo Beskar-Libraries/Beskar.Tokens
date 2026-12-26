@@ -56,7 +56,11 @@ public static class SecretsTokenServiceCollectionExtensions
          ArgumentException.ThrowIfNullOrWhiteSpace(keyName);
 
          services.Replace(ServiceDescriptor.Singleton<IPasswordPepperProvider>(sp =>
-            new SecretsPasswordPepperProvider(sp.GetRequiredService<IKeyRing>(), keyName, purpose)));
+            new SecretsPasswordPepperProvider(
+               sp.GetRequiredService<IKeyRing>(),
+               keyName,
+               purpose,
+               sp.GetService<TimeProvider>())));
 
          return services;
       }

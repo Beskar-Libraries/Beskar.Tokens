@@ -75,26 +75,31 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
 
       try
       {
-         if (!string.IsNullOrEmpty(requestedKeyId))
+         var now = _timeProvider.GetUtcNow();
+         var activeInfo = FindActivePublicKey();
+
+         if (activeInfo is null)
          {
-            var activeInfo = FindActivePublicKey();
+            return new(string.IsNullOrEmpty(requestedKeyId)
+               ? TokenError.Create(TokenErrorCode.KeyNotFound, $"No active signing key found for '{_keyName}'.")
+               : TokenError.KeyNotFound(requestedKeyId));
+         }
 
-            if (activeInfo is null)
-            {
-               return new(TokenError.KeyNotFound(requestedKeyId));
-            }
+         var activeKeyId = SecretsSymmetricTokenKeyProvider.FormatKeyId(_keyName, activeInfo.Value.Version);
 
-            var activeKeyId = SecretsSymmetricTokenKeyProvider.FormatKeyId(_keyName, activeInfo.Value.Version);
+         if (!string.IsNullOrEmpty(requestedKeyId) && !string.Equals(requestedKeyId, activeKeyId, StringComparison.Ordinal))
+         {
+            return new(TokenError.Create(TokenErrorCode.KeyNotFound, $"Requested key '{requestedKeyId}' is not the active primary key ('{activeKeyId}')."));
+         }
 
-            if (!string.Equals(requestedKeyId, activeKeyId, StringComparison.Ordinal))
-            {
-               return new(TokenError.Create(TokenErrorCode.KeyNotFound, $"Requested key '{requestedKeyId}' is not the active primary key ('{activeKeyId}')."));
-            }
+         if (activeInfo.Value.ExpiresAt is { } activeExpiresAt && now >= activeExpiresAt)
+         {
+            return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Active key '{activeKeyId}' has expired."));
+         }
 
-            if (activeInfo.Value.Algorithm != expectedAlg)
-            {
-               return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, $"Active key '{activeKeyId}' algorithm does not match '{algorithm.ToFastString()}'."));
-            }
+         if (activeInfo.Value.Algorithm != expectedAlg)
+         {
+            return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, $"Active key '{activeKeyId}' algorithm does not match '{algorithm.ToFastString()}'."));
          }
 
          var signRes = _signingKeyRing.SignData(_keyName, data);
@@ -256,17 +261,21 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
             }
 
             var info = activeInfo.Value;
-
-            if (info.Algorithm != SigningAlgorithm.EcdsaP384Sha384)
-            {
-               return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, "PASETO v3.public requires an EcdsaP384Sha384 key."));
-            }
-
             var expectedKeyId = SecretsSymmetricTokenKeyProvider.FormatKeyId(_keyName, info.Version);
 
             if (!string.IsNullOrEmpty(requestedKeyId) && !string.Equals(requestedKeyId, expectedKeyId, StringComparison.Ordinal))
             {
                return new(TokenError.KeyNotFound(requestedKeyId));
+            }
+
+            if (info.ExpiresAt is { } expiresAt && _timeProvider.GetUtcNow() >= expiresAt)
+            {
+               return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Active key '{expectedKeyId}' has expired."));
+            }
+
+            if (info.Algorithm != SigningAlgorithm.EcdsaP384Sha384)
+            {
+               return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, "PASETO v3.public requires an EcdsaP384Sha384 key."));
             }
 
             var compressedPk = ExportCompressedP384FromSpki(info.SubjectPublicKeyInfo);
@@ -348,23 +357,28 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
                return new(TokenError.KeyNotFound(new string(keyId)));
             }
 
-            for (var i = 0; i < pubKeys.Count; i++)
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-               var info = pubKeys[i];
+               var keysToScan = attempt == 0 ? pubKeys : _signingKeyRing.ExportPublicKeys(_keyName);
 
-               if (info.Version == version)
+               for (var i = 0; i < keysToScan.Count; i++)
                {
-                  if (info.State == KeyVersionState.Revoked)
-                  {
-                     return new(TokenError.KeyRevoked(new string(keyId)));
-                  }
+                  var info = keysToScan[i];
 
-                  if (info.ExpiresAt is { } expiresAt && now >= expiresAt)
+                  if (info.Version == version)
                   {
-                     return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Key '{new string(keyId)}' has expired."));
-                  }
+                     if (info.State == KeyVersionState.Revoked)
+                     {
+                        return new(TokenError.KeyRevoked(new string(keyId)));
+                     }
 
-                  return VerifyPasetoV3WithPublicInfo(info, message, footer, implicitAssertion, signature);
+                     if (info.ExpiresAt is { } expiresAt && now >= expiresAt)
+                     {
+                        return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Key '{new string(keyId)}' has expired."));
+                     }
+
+                     return VerifyPasetoV3WithPublicInfo(info, message, footer, implicitAssertion, signature);
+                  }
                }
             }
 

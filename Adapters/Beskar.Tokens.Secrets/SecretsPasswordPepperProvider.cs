@@ -20,12 +20,14 @@ public sealed class SecretsPasswordPepperProvider : IPasswordPepperProvider
    private readonly IKeyRing _keyRing;
    private readonly string _keyName;
    private readonly KeyPurpose _purpose;
+   private readonly TimeProvider _timeProvider;
 
    /// <summary>Initializes a new <see cref="SecretsPasswordPepperProvider"/>.</summary>
    public SecretsPasswordPepperProvider(
       IKeyRing keyRing,
       string keyName,
-      KeyPurpose purpose = KeyPurpose.SymmetricSigning)
+      KeyPurpose purpose = KeyPurpose.SymmetricSigning,
+      TimeProvider? timeProvider = null)
    {
       ArgumentNullException.ThrowIfNull(keyRing);
       ArgumentException.ThrowIfNullOrWhiteSpace(keyName);
@@ -38,6 +40,7 @@ public sealed class SecretsPasswordPepperProvider : IPasswordPepperProvider
       _keyRing = keyRing;
       _keyName = keyName;
       _purpose = purpose;
+      _timeProvider = timeProvider ?? TimeProvider.System;
    }
 
    /// <summary>Gets the logical key family name inside <see cref="IKeyRing"/>.</summary>
@@ -69,7 +72,14 @@ public sealed class SecretsPasswordPepperProvider : IPasswordPepperProvider
             return new(SecretsSymmetricTokenKeyProvider.MapSecretError(result.Error));
          }
 
-         keyId = SecretsSymmetricTokenKeyProvider.FormatKeyId(_keyName, result.Success.Version);
+         var formattedKeyId = SecretsSymmetricTokenKeyProvider.FormatKeyId(_keyName, result.Success.Version);
+
+         if (result.Success.ExpiresAt.HasValue && _timeProvider.GetUtcNow() >= result.Success.ExpiresAt.Value)
+         {
+            return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Active pepper key '{formattedKeyId}' has expired."));
+         }
+
+         keyId = formattedKeyId;
          bytesWritten = KeyRingExportLength;
          exported = true;
          return new();

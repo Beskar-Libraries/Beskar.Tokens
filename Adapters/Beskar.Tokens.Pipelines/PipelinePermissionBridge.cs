@@ -126,7 +126,7 @@ public static class PipelinePermissionBridge
          effectiveMfa = mfaVerifiedAtUtc;
       }
 
-      var applyAttenuation = attenuateByTokenScopes && hasExplicitScopes;
+      var applyAttenuation = (isApiKey || attenuateByTokenScopes) && hasExplicitScopes;
 
       return new PrincipalPermissionContext<TMask>(
          principal.UserId,

@@ -190,8 +190,7 @@ public sealed class BeskarTokenAuthenticationMiddleware
       }
       else if (!hasApiKeyHeader
          && !string.IsNullOrEmpty(_options.SessionCookieName)
-         && context.Request.Cookies.TryGetValue(_options.SessionCookieName, out var cookieToken)
-         && !string.IsNullOrWhiteSpace(cookieToken))
+         && TryExtractSessionCookie(context, _options.SessionCookieName, out var cookieToken, out var isInvalidCookie))
       {
          if (_options.EnforceCookieCsrfProtection
             && RequiresCookieCsrfValidation(context)
@@ -201,7 +200,9 @@ public sealed class BeskarTokenAuthenticationMiddleware
             return;
          }
 
-         if (!TokenHeaderExtractor.TryExtractApiKey(cookieToken.AsSpan(), out var cookieStart, out var cookieLen))
+         if (isInvalidCookie
+            || string.IsNullOrWhiteSpace(cookieToken)
+            || !TokenHeaderExtractor.TryExtractApiKey(cookieToken.AsSpan(), out var cookieStart, out var cookieLen))
          {
             if (_options.RejectInvalidCredentialsImmediately)
             {
@@ -267,7 +268,7 @@ public sealed class BeskarTokenAuthenticationMiddleware
             IsAuthenticated = true,
             SubjectId = v.Subject,
             TenantId = v.TenantId,
-            TokenId = string.IsNullOrWhiteSpace(v.TokenId) ? null : v.TokenId.Trim(),
+            TokenId = string.IsNullOrWhiteSpace(v.TokenId) ? null : v.TokenId,
             Format = v.Version == PasetoVersion.V3
                ? (v.Purpose == PasetoPurpose.Local ? TokenFormat.PasetoV3Local : TokenFormat.PasetoV3Public)
                : (v.Purpose == PasetoPurpose.Local ? TokenFormat.PasetoV4Local : TokenFormat.PasetoV4Public),
@@ -307,7 +308,7 @@ public sealed class BeskarTokenAuthenticationMiddleware
             IsAuthenticated = true,
             SubjectId = v.Subject,
             TenantId = v.TenantId,
-            TokenId = string.IsNullOrWhiteSpace(v.TokenId) ? null : v.TokenId.Trim(),
+            TokenId = string.IsNullOrWhiteSpace(v.TokenId) ? null : v.TokenId,
             Format = TokenFormat.Jwt,
             Scopes = v.Scopes,
             Roles = v.Roles,
@@ -419,6 +420,124 @@ public sealed class BeskarTokenAuthenticationMiddleware
    {
       var origins = context.Request.Headers.Origin;
       return origins.Count == 1 ? origins[0] : null;
+   }
+
+   private static bool TryExtractSessionCookie(
+      HttpContext context,
+      string sessionCookieName,
+      out string? cookieToken,
+      out bool isInvalidCookie)
+   {
+      cookieToken = null;
+      isInvalidCookie = false;
+
+      var cookieHeaders = context.Request.Headers.Cookie;
+
+      if (cookieHeaders.Count == 0)
+      {
+         return false;
+      }
+
+      var targetName = sessionCookieName.AsSpan();
+      var exactMatches = 0;
+      var caseCollidingMatches = 0;
+      string? matchedValue = null;
+
+      for (var i = 0; i < cookieHeaders.Count; i++)
+      {
+         var header = cookieHeaders[i];
+
+         if (string.IsNullOrEmpty(header))
+         {
+            continue;
+         }
+
+         var remaining = header.AsSpan();
+
+         while (!remaining.IsEmpty)
+         {
+            var sepIdx = remaining.IndexOf(';');
+            ReadOnlySpan<char> pair;
+
+            if (sepIdx >= 0)
+            {
+               pair = remaining[..sepIdx];
+               remaining = remaining[(sepIdx + 1)..];
+            }
+            else
+            {
+               pair = remaining;
+               remaining = default;
+            }
+
+            pair = TrimCookieWhitespace(pair);
+
+            if (pair.IsEmpty)
+            {
+               continue;
+            }
+
+            var eqIdx = pair.IndexOf('=');
+
+            if (eqIdx <= 0)
+            {
+               continue;
+            }
+
+            var name = TrimCookieWhitespace(pair[..eqIdx]);
+
+            if (!name.Equals(targetName, StringComparison.OrdinalIgnoreCase))
+            {
+               continue;
+            }
+
+            if (name.Equals(targetName, StringComparison.Ordinal))
+            {
+               exactMatches++;
+
+               if (exactMatches == 1)
+               {
+                  matchedValue = new string(TrimCookieWhitespace(pair[(eqIdx + 1)..]));
+               }
+            }
+            else
+            {
+               caseCollidingMatches++;
+            }
+         }
+      }
+
+      if (exactMatches == 0 && caseCollidingMatches == 0)
+      {
+         return false;
+      }
+
+      if (exactMatches != 1 || caseCollidingMatches > 0 || string.IsNullOrWhiteSpace(matchedValue))
+      {
+         isInvalidCookie = true;
+         return true;
+      }
+
+      cookieToken = matchedValue;
+      return true;
+   }
+
+   private static ReadOnlySpan<char> TrimCookieWhitespace(ReadOnlySpan<char> span)
+   {
+      var left = 0;
+      var right = span.Length;
+
+      while (left < right && (span[left] == ' ' || span[left] == '\t'))
+      {
+         left++;
+      }
+
+      while (right > left && (span[right - 1] == ' ' || span[right - 1] == '\t'))
+      {
+         right--;
+      }
+
+      return span[left..right];
    }
 
    private static void ValidateApiKeyHeaderName(string headerName)

@@ -20,6 +20,7 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
 {
    private const int MaxReasonLength = 512;
    private const int MaxUpsertConflictRetries = 3;
+   private const int SqlInClauseBatchSize = 500;
 
    private readonly IDbContextFactory<TDbContext> _contextFactory;
    private readonly string _permissionSet;
@@ -123,16 +124,53 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
       var hasSubject = !string.IsNullOrWhiteSpace(subjectId);
 
       await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-      var rows = await db.Set<PermissionOverrideEntity>()
-         .AsNoTracking()
-         .Where(o => o.PermissionSet == _permissionSet
-            && o.TenantId == tenantKey
-            && scopeArray.Contains(o.ScopeKey)
-            && (o.ExpiresAtUtcTicks == null || o.ExpiresAtUtcTicks > nowTicks)
-            && ((hasSubject && o.PrincipalKind == (byte)PermissionPrincipalKind.Subject && o.PrincipalId == subjectId)
-               || (groupArray.Length > 0 && o.PrincipalKind == (byte)PermissionPrincipalKind.Group && groupArray.Contains(o.PrincipalId))))
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
+      var overrideSet = db.Set<PermissionOverrideEntity>();
+      var rows = new List<PermissionOverrideEntity>();
+
+      for (var scopeOffset = 0; scopeOffset < scopeArray.Length; scopeOffset += SqlInClauseBatchSize)
+      {
+         var scopeLen = Math.Min(SqlInClauseBatchSize, scopeArray.Length - scopeOffset);
+         var scopeChunk = scopeOffset == 0 && scopeLen == scopeArray.Length
+            ? scopeArray
+            : scopeArray[scopeOffset..(scopeOffset + scopeLen)];
+
+         if (hasSubject)
+         {
+            var subjectRows = await overrideSet
+               .AsNoTracking()
+               .Where(o => o.PermissionSet == _permissionSet
+                  && o.TenantId == tenantKey
+                  && scopeChunk.Contains(o.ScopeKey)
+                  && (o.ExpiresAtUtcTicks == null || o.ExpiresAtUtcTicks > nowTicks)
+                  && o.PrincipalKind == (byte)PermissionPrincipalKind.Subject
+                  && o.PrincipalId == subjectId)
+               .ToListAsync(ct)
+               .ConfigureAwait(false);
+
+            rows.AddRange(subjectRows);
+         }
+
+         for (var groupOffset = 0; groupOffset < groupArray.Length; groupOffset += SqlInClauseBatchSize)
+         {
+            var groupLen = Math.Min(SqlInClauseBatchSize, groupArray.Length - groupOffset);
+            var groupChunk = groupOffset == 0 && groupLen == groupArray.Length
+               ? groupArray
+               : groupArray[groupOffset..(groupOffset + groupLen)];
+
+            var groupRows = await overrideSet
+               .AsNoTracking()
+               .Where(o => o.PermissionSet == _permissionSet
+                  && o.TenantId == tenantKey
+                  && scopeChunk.Contains(o.ScopeKey)
+                  && (o.ExpiresAtUtcTicks == null || o.ExpiresAtUtcTicks > nowTicks)
+                  && o.PrincipalKind == (byte)PermissionPrincipalKind.Group
+                  && groupChunk.Contains(o.PrincipalId))
+               .ToListAsync(ct)
+               .ConfigureAwait(false);
+
+            rows.AddRange(groupRows);
+         }
+      }
 
       var grants = TMask.Empty;
       var denies = TMask.Empty;

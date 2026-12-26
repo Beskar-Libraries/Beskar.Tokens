@@ -25,12 +25,15 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
    private const int MaxScopeTypeLength = 64;
    private const int MaxIdentifierLength = 128;
    private const int MaxMessageLength = 1024;
+   private static readonly TimeSpan MaxDrainTimeout = TimeSpan.FromMilliseconds(int.MaxValue);
 
    private readonly IAuditRecorder _auditRecorder;
    private readonly TokenAuditOptions _options;
+   private readonly TimeSpan _shutdownDrainTimeout;
    private readonly Channel<TokenAuditWorkItem> _priorityChannel;
    private readonly Channel<TokenAuditWorkItem> _routineChannel;
    private readonly CancellationTokenSource _shutdownCts = new();
+   private readonly TaskCompletionSource _disposeComplete = new(TaskCreationOptions.RunContinuationsAsynchronously);
    private readonly Task _drainTask;
 
    private long _totalRecorded;
@@ -58,6 +61,10 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
       {
          throw new ArgumentOutOfRangeException(nameof(options), "ShutdownDrainTimeout must be positive.");
       }
+
+      _shutdownDrainTimeout = _options.ShutdownDrainTimeout > MaxDrainTimeout
+         ? MaxDrainTimeout
+         : _options.ShutdownDrainTimeout;
 
       _priorityChannel = Channel.CreateBounded<TokenAuditWorkItem>(
          new BoundedChannelOptions(Math.Max(MinPriorityCapacity, _options.MaxQueuedEvents))
@@ -107,6 +114,11 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
 
       if (!target.Writer.TryWrite(new TokenAuditWorkItem(true, auditEvent, default, null)))
       {
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            return;
+         }
+
          Interlocked.Increment(ref _totalDropped);
 
          try
@@ -137,6 +149,11 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
 
       if (!target.Writer.TryWrite(new TokenAuditWorkItem(false, default, auditEvent, null)))
       {
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            return;
+         }
+
          Interlocked.Increment(ref _totalDropped);
 
          try
@@ -187,7 +204,7 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
 
          try
          {
-            await _drainTask.WaitAsync(_options.ShutdownDrainTimeout).ConfigureAwait(false);
+            await _drainTask.WaitAsync(_shutdownDrainTimeout).ConfigureAwait(false);
          }
          catch (TimeoutException)
          {
@@ -225,23 +242,14 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
                   TaskContinuationOptions.ExecuteSynchronously,
                   TaskScheduler.Default);
             }
+
+            _disposeComplete.TrySetResult();
          }
 
          return;
       }
 
-      try
-      {
-         await _drainTask.WaitAsync(_options.ShutdownDrainTimeout).ConfigureAwait(false);
-      }
-      catch (OperationCanceledException)
-      {
-         // ignored
-      }
-      catch (TimeoutException)
-      {
-         // ignored
-      }
+      await _disposeComplete.Task.ConfigureAwait(false);
    }
 
    /// <inheritdoc />
@@ -249,48 +257,48 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
    {
       if (Interlocked.Exchange(ref _disposed, 1) == 0)
       {
-         _priorityChannel.Writer.TryComplete();
-         _routineChannel.Writer.TryComplete();
-
-         if (!_drainTask.Wait(_options.ShutdownDrainTimeout))
+         try
          {
-            _shutdownCts.Cancel();
+            _priorityChannel.Writer.TryComplete();
+            _routineChannel.Writer.TryComplete();
 
-            try
+            if (!_drainTask.Wait(_shutdownDrainTimeout))
             {
-               _drainTask.Wait(TimeSpan.FromSeconds(1));
-            }
-            catch
-            {
-               // ignored
+               _shutdownCts.Cancel();
+
+               try
+               {
+                  _drainTask.Wait(TimeSpan.FromSeconds(1));
+               }
+               catch
+               {
+                  // ignored
+               }
             }
          }
+         finally
+         {
+            if (_drainTask.IsCompleted)
+            {
+               _shutdownCts.Dispose();
+            }
+            else
+            {
+               _ = _drainTask.ContinueWith(
+                  static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                  _shutdownCts,
+                  CancellationToken.None,
+                  TaskContinuationOptions.ExecuteSynchronously,
+                  TaskScheduler.Default);
+            }
 
-         if (_drainTask.IsCompleted)
-         {
-            _shutdownCts.Dispose();
-         }
-         else
-         {
-            _ = _drainTask.ContinueWith(
-               static (_, state) => ((CancellationTokenSource)state!).Dispose(),
-               _shutdownCts,
-               CancellationToken.None,
-               TaskContinuationOptions.ExecuteSynchronously,
-               TaskScheduler.Default);
+            _disposeComplete.TrySetResult();
          }
 
          return;
       }
 
-      try
-      {
-         _drainTask.Wait(_options.ShutdownDrainTimeout);
-      }
-      catch
-      {
-         // ignored
-      }
+      _disposeComplete.Task.GetAwaiter().GetResult();
    }
 
    private bool ShouldAuditTokenEvent(in TokenAuditEvent evt)
@@ -586,8 +594,13 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
 
          if (char.IsHighSurrogate(ch))
          {
-            if (i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]) && sb.Length + 2 <= maxLength)
+            if (i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]))
             {
+               if (sb.Length + 2 > maxLength)
+               {
+                  break;
+               }
+
                sb.Append(ch);
                sb.Append(value[++i]);
             }

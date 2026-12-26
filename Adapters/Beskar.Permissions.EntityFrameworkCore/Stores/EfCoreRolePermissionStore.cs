@@ -239,7 +239,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       }
 
       var trimmedRole = roleName.Trim();
-      var normalizedRole = trimmedRole.ToUpperInvariant();
+      var normalizedRole = PermissionEntityKeyHash.NormalizeRoleNameOrdinalIgnoreCase(trimmedRole);
       var normalizedTenant = string.IsNullOrEmpty(tenantKey) ? null : tenantKey;
       var keyHash = PermissionEntityKeyHash.ForRole(_permissionSet, tenantKey, normalizedRole);
 
@@ -306,7 +306,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       }
 
       var trimmedRole = roleName.Trim();
-      var normalizedRole = trimmedRole.ToUpperInvariant();
+      var normalizedRole = PermissionEntityKeyHash.NormalizeRoleNameOrdinalIgnoreCase(trimmedRole);
       var normalizedTenant = string.IsNullOrEmpty(tenantKey) ? null : tenantKey;
       var keyHash = PermissionEntityKeyHash.ForRole(_permissionSet, tenantKey, normalizedRole);
 
@@ -496,7 +496,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       ArgumentException.ThrowIfNullOrWhiteSpace(roleName);
       var trimmed = roleName.Trim();
       ValidateIdentifier(trimmed, nameof(roleName));
-      var normalized = trimmed.ToUpperInvariant();
+      var normalized = PermissionEntityKeyHash.NormalizeRoleNameOrdinalIgnoreCase(trimmed);
 
       if (normalized.Length > 128)
       {

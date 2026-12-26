@@ -242,6 +242,11 @@ public static class BeskarAspNetCoreExtensions
       }
       else
       {
+         if (!string.IsNullOrEmpty(auth.TenantId) && !IsValidTenantIdentifier(auth.TenantId))
+         {
+            return CreateForbiddenResult(httpContext, PermissionDenyReason.TenantMismatch);
+         }
+
          var roleStore = httpContext.RequestServices.GetRequiredService<IRolePermissionStore<TMask>>();
          var membershipStore = httpContext.RequestServices.GetService<IPermissionMembershipStore>();
          var overrideStore = httpContext.RequestServices.GetService<ISubjectPermissionOverrideStore<TMask>>();
@@ -293,7 +298,7 @@ public static class BeskarAspNetCoreExtensions
             && elevationStore is not null
             && !string.IsNullOrWhiteSpace(auth.SubjectId))
          {
-            var sessionId = string.IsNullOrWhiteSpace(auth.TokenId) ? null : auth.TokenId.Trim();
+            var sessionId = string.IsNullOrWhiteSpace(auth.TokenId) ? null : auth.TokenId;
             var grant = await elevationStore.GetActiveElevationAsync(
                auth.SubjectId,
                auth.TenantId,
@@ -342,6 +347,24 @@ public static class BeskarAspNetCoreExtensions
       }
 
       return await next(invocationContext).ConfigureAwait(false);
+   }
+
+   private static bool IsValidTenantIdentifier(string tenantId)
+   {
+      if (string.IsNullOrWhiteSpace(tenantId) || tenantId.Length > 128)
+      {
+         return false;
+      }
+
+      for (var i = 0; i < tenantId.Length; i++)
+      {
+         if (char.IsControl(tenantId[i]))
+         {
+            return false;
+         }
+      }
+
+      return true;
    }
 
    private static IResult CreateForbiddenResult(HttpContext httpContext, PermissionDenyReason denyReason)
