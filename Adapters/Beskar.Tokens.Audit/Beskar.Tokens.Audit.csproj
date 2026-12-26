@@ -4,6 +4,7 @@
       <Title>Beskar.Tokens.Audit</Title>
       <Description>Beskar.Audit adapter streaming Beskar.Tokens and Beskar.Permissions security events into tamper-evident SHA-256 hash-chained audit logs with secret redaction and priority-lane isolation.</Description>
       <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
       <IsAotCompatible>true</IsAotCompatible>
    </PropertyGroup>
 

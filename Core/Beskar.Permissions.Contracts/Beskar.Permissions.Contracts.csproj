@@ -4,6 +4,7 @@
       <Title>Beskar.Permissions.Contracts</Title>
       <Description>Zero-allocation compile-time bitmask RBAC contracts, attributes, enums, Flags128/Flags256/Flags512 mask primitives, scoped team/group membership contracts, runtime overrides, and step-up MFA elevation abstractions for Beskar.Permissions.</Description>
       <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
       <IsAotCompatible>true</IsAotCompatible>
    </PropertyGroup>
 

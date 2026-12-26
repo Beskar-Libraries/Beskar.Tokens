@@ -36,4 +36,4 @@ Every expiration, clock-skew, rotation-grace, TOTP window, lockout, JIT override
 
 - Core contracts, token services, `Argon2id`, `Beskar.Permissions`, the Roslyn source generator, and `Beskar.Tokens.AspNetCore` are 100% reflection-free (`System.Text.Json` parsing uses `Utf8JsonReader` / `Utf8JsonWriter` directly without reflection serialization).
 - All DI registrations are closed-generic (`AddBeskarPermissionSet<TMask, TCatalog>()`) so no `MakeGenericType` over value types (`struct` masks) occurs under NativeAOT.
-- Every NuGet package ships with `<IsAotCompatible>true</IsAotCompatible>` and `<IsTrimmable>true</IsTrimmable>` and is verified under `PublishTrimmed=true` + `TrimMode=full`.
+- Every core and non-EF-Core NuGet package ships with `<IsAotCompatible>true</IsAotCompatible>` and is verified under `PublishTrimmed=true` + `TrimMode=full`.

@@ -4,6 +4,7 @@
       <Title>Beskar.Permissions</Title>
       <Description>Compile-time [PermissionSet] bitmask RBAC engine compiled onto Beskar.Memory Flags128/Flags256/Flags512 for O(1), 0-byte permission evaluation, explicit Deny precedence, hierarchical teams/project groups, runtime overrides, 30-minute step-up MFA elevation, and bundled Roslyn source generator.</Description>
       <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
       <IsAotCompatible>true</IsAotCompatible>
    </PropertyGroup>
 

@@ -4,6 +4,7 @@
       <Title>Beskar.Tokens.Pipelines</Title>
       <Description>Beskar.Pipelines and Beskar.Pipelines.Mqtt adapter bridging MQTT v5.0 cluster-wide token revocation sync, composite API-key/JWT/PASETO authentication, and compiled bitmask permission checks with step-up MFA elevation.</Description>
       <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
       <IsAotCompatible>true</IsAotCompatible>
    </PropertyGroup>
 

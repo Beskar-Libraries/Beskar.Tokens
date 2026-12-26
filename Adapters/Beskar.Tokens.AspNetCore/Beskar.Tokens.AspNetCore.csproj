@@ -4,6 +4,7 @@
       <Title>Beskar.Tokens.AspNetCore</Title>
       <Description>Zero-reflection ASP.NET Core middleware, hardened HttpOnly session cookie auth with CSRF protection, O(1) bitmask permission endpoint filters with step-up MFA elevation, and JWKS endpoint helpers for Beskar.Tokens and Beskar.Permissions.</Description>
       <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
       <IsAotCompatible>true</IsAotCompatible>
    </PropertyGroup>
 

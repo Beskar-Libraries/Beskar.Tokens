@@ -4,6 +4,7 @@
       <Title>Beskar.Tokens.Contracts</Title>
       <Description>Zero-reflection contracts, models, enums, password hashing abstractions, and cryptographic key/revocation/audit interfaces for Beskar.Tokens.</Description>
       <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
       <IsAotCompatible>true</IsAotCompatible>
    </PropertyGroup>
 

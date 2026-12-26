@@ -4,6 +4,7 @@
       <Title>Beskar.Tokens</Title>
       <Description>Enterprise-grade, NativeAOT-ready authentication primitives: prefixed API keys with constant-time hash checks and CRC-32 validation, Span-based JWT (HMAC, ECDSA, Ed25519, post-quantum FIPS 204 ML-DSA-44/65/87 + AKP JWKS) and PASETO v3/v4 validation, RFC 9106 Argon2id password hashing with rotatable peppers, RFC 6238 TOTP/HOTP MFA with replay protection and recovery codes, and signed/encrypted one-time action tokens.</Description>
       <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
       <IsAotCompatible>true</IsAotCompatible>
    </PropertyGroup>
 
