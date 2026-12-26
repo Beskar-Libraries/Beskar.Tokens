@@ -24,7 +24,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
    private readonly TimeProvider _timeProvider;
    private readonly IEd25519Provider _ed25519;
    private readonly int _maxKeys;
-   private bool _disposed;
+   private int _disposed;
 
    /// <summary>Initializes a new <see cref="InMemoryAsymmetricTokenKeyProvider"/>.</summary>
    public InMemoryAsymmetricTokenKeyProvider(
@@ -35,6 +35,47 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       _timeProvider = timeProvider ?? TimeProvider.System;
       _ed25519 = ed25519Provider ?? Ed25519Provider.Instance;
       _maxKeys = Math.Max(16, maxKeys);
+   }
+
+   /// <summary>Gets the current number of tracked key entries (including revoked tombstones).</summary>
+   public int Count
+   {
+      get
+      {
+         if (!TryEnterReadLock())
+         {
+            return 0;
+         }
+
+         try
+         {
+            return _keys.Count;
+         }
+         finally
+         {
+            _gate.ExitReadLock();
+         }
+      }
+   }
+
+   /// <summary>Disposes and removes all expired non-revoked keys to reclaim cryptographic handles deterministically.</summary>
+   public int PruneExpiredKeys()
+   {
+      var now = _timeProvider.GetUtcNow();
+
+      if (!TryEnterWriteLock())
+      {
+         return 0;
+      }
+
+      try
+      {
+         return PruneExpiredLocked(now);
+      }
+      finally
+      {
+         _gate.ExitWriteLock();
+      }
    }
 
    /// <summary>Generates a new random asymmetric key pair and optionally marks it active for its algorithm family.</summary>
@@ -216,15 +257,18 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          var now = _timeProvider.GetUtcNow();
          DateTimeOffset? expiresAt = ComputeExpiry(now, lifetime);
 
-         _gate.EnterWriteLock();
+         EnterWriteLockOrThrow();
 
          try
          {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-
             if (_keys.TryGetValue(keyId, out var existing) && existing.IsRevoked)
             {
                throw new InvalidOperationException($"Revoked key identifier '{keyId}' cannot be reused.");
+            }
+
+            if (existing is null)
+            {
+               EnsureCapacityForInsertLocked(now);
             }
 
             if (makeActive)
@@ -291,12 +335,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       DateTimeOffset? expiresAt = ComputeExpiry(now, lifetime);
       var pubCopy = publicKey32.ToArray();
 
-      _gate.EnterWriteLock();
+      EnterWriteLockOrThrow();
 
       try
       {
-         ObjectDisposedException.ThrowIf(_disposed, this);
-
          if (_keys.TryGetValue(keyId, out var old))
          {
             if (old.IsRevoked)
@@ -310,6 +352,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             }
 
             old.Dispose();
+         }
+         else
+         {
+            EnsureCapacityForInsertLocked(now);
          }
 
          var entry = new AsymmetricKeyEntry(
@@ -560,14 +606,13 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWKS JSON is missing the 'keys' array."));
          }
 
-         _gate.EnterWriteLock();
+         if (!TryEnterWriteLock())
+         {
+            return new(TokenError.Create(TokenErrorCode.Disposed, "Asymmetric key provider has been disposed."));
+         }
 
          try
          {
-            if (_disposed)
-            {
-               return new(TokenError.Create(TokenErrorCode.Disposed, "Asymmetric key provider has been disposed."));
-            }
 
             for (var i = 0; i < staged.Count; i++)
             {
@@ -672,12 +717,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          return false;
       }
 
-      _gate.EnterWriteLock();
+      EnterWriteLockOrThrow();
 
       try
       {
-         ObjectDisposedException.ThrowIf(_disposed, this);
-
          if (!_keys.TryGetValue(keyId, out var entry))
          {
             return false;
@@ -702,15 +745,13 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
    {
       signatureLength = 0;
 
-      _gate.EnterReadLock();
+      if (!TryEnterReadLock())
+      {
+         return new(TokenError.Create(TokenErrorCode.Disposed, "Asymmetric key provider has been disposed."));
+      }
 
       try
       {
-         if (_disposed)
-         {
-            return new(TokenError.Create(TokenErrorCode.Disposed, "Asymmetric key provider has been disposed."));
-         }
-
          var entryResult = ResolveSigningEntry(algorithm, requestedKeyId);
 
          if (entryResult.Failed)
@@ -834,15 +875,14 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       ReadOnlySpan<byte> signature)
    {
       var now = _timeProvider.GetUtcNow();
-      _gate.EnterReadLock();
+
+      if (!TryEnterReadLock())
+      {
+         return new(TokenError.Create(TokenErrorCode.Disposed, "Asymmetric key provider has been disposed."));
+      }
 
       try
       {
-         if (_disposed)
-         {
-            return new(TokenError.Create(TokenErrorCode.Disposed, "Asymmetric key provider has been disposed."));
-         }
-
          if (!keyId.IsEmpty)
          {
             var lookup = _keys.GetAlternateLookup<ReadOnlySpan<char>>();
@@ -911,15 +951,13 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          return new(TokenError.InvalidArgument("PASETO v3.public requires a 96-byte signature destination."));
       }
 
-      _gate.EnterReadLock();
+      if (!TryEnterReadLock())
+      {
+         return new(TokenError.Create(TokenErrorCode.Disposed, "Asymmetric key provider has been disposed."));
+      }
 
       try
       {
-         if (_disposed)
-         {
-            return new(TokenError.Create(TokenErrorCode.Disposed, "Asymmetric key provider has been disposed."));
-         }
-
          var entryResult = ResolveSigningEntry(JwtAlgorithm.ES384, requestedKeyId);
 
          if (entryResult.Failed)
@@ -998,15 +1036,14 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
 
       var now = _timeProvider.GetUtcNow();
-      _gate.EnterReadLock();
+
+      if (!TryEnterReadLock())
+      {
+         return new(TokenError.Create(TokenErrorCode.Disposed, "Asymmetric key provider has been disposed."));
+      }
 
       try
       {
-         if (_disposed)
-         {
-            return new(TokenError.Create(TokenErrorCode.Disposed, "Asymmetric key provider has been disposed."));
-         }
-
          if (!keyId.IsEmpty)
          {
             var lookup = _keys.GetAlternateLookup<ReadOnlySpan<char>>();
@@ -1075,15 +1112,14 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
 
       var now = _timeProvider.GetUtcNow();
-      _gate.EnterReadLock();
+
+      if (!TryEnterReadLock())
+      {
+         return new(TokenError.Create(TokenErrorCode.Disposed, "Asymmetric key provider has been disposed."));
+      }
 
       try
       {
-         if (_disposed)
-         {
-            return new(TokenError.Create(TokenErrorCode.Disposed, "Asymmetric key provider has been disposed."));
-         }
-
          AsymmetricKeyEntry? selected = null;
 
          if (!string.IsNullOrEmpty(requestedKeyId))
@@ -1147,15 +1183,14 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
 
       var now = _timeProvider.GetUtcNow();
-      _gate.EnterReadLock();
+
+      if (!TryEnterReadLock())
+      {
+         return new(TokenError.Create(TokenErrorCode.Disposed, "Asymmetric key provider has been disposed."));
+      }
 
       try
       {
-         if (_disposed)
-         {
-            return new(TokenError.Create(TokenErrorCode.Disposed, "Asymmetric key provider has been disposed."));
-         }
-
          if (!keyId.IsEmpty)
          {
             var lookup = _keys.GetAlternateLookup<ReadOnlySpan<char>>();
@@ -1212,15 +1247,14 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
    public IReadOnlyList<AsymmetricPublicKeyInfo> GetPublicKeys()
    {
       var now = _timeProvider.GetUtcNow();
-      _gate.EnterReadLock();
+
+      if (!TryEnterReadLock())
+      {
+         return [];
+      }
 
       try
       {
-         if (_disposed)
-         {
-            return [];
-         }
-
          var list = new List<AsymmetricPublicKeyInfo>(_keys.Count);
 
          foreach (var entry in _keys.Values)
@@ -1242,35 +1276,151 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
    /// <inheritdoc />
    public void Dispose()
    {
-      _gate.EnterWriteLock();
+      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      {
+         return;
+      }
 
       try
       {
-         if (_disposed)
+         _gate.EnterWriteLock();
+
+         try
          {
-            return;
+            foreach (var entry in _keys.Values)
+            {
+               try
+               {
+                  entry.Dispose();
+               }
+               catch
+               {
+                  // ignored
+               }
+            }
+
+            _keys.Clear();
+         }
+         finally
+         {
+            _gate.ExitWriteLock();
          }
 
-         _disposed = true;
-
-         foreach (var entry in _keys.Values)
-         {
-            try
-            {
-               entry.Dispose();
-            }
-            catch
-            {
-               // ignored
-            }
-         }
-
-         _keys.Clear();
+         _gate.Dispose();
       }
-      finally
+      catch (Exception ex) when (ex is ObjectDisposedException or SynchronizationLockException)
+      {
+         // ignored
+      }
+   }
+
+   private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+   private bool TryEnterReadLock()
+   {
+      if (IsDisposed)
+      {
+         return false;
+      }
+
+      try
+      {
+         _gate.EnterReadLock();
+      }
+      catch (ObjectDisposedException)
+      {
+         return false;
+      }
+
+      if (IsDisposed)
+      {
+         _gate.ExitReadLock();
+         return false;
+      }
+
+      return true;
+   }
+
+   private bool TryEnterWriteLock()
+   {
+      if (IsDisposed)
+      {
+         return false;
+      }
+
+      try
+      {
+         _gate.EnterWriteLock();
+      }
+      catch (ObjectDisposedException)
+      {
+         return false;
+      }
+
+      if (IsDisposed)
       {
          _gate.ExitWriteLock();
+         return false;
       }
+
+      return true;
+   }
+
+   private void EnterWriteLockOrThrow()
+   {
+      if (!TryEnterWriteLock())
+      {
+         throw new ObjectDisposedException(nameof(InMemoryAsymmetricTokenKeyProvider));
+      }
+   }
+
+   private void EnsureCapacityForInsertLocked(DateTimeOffset now)
+   {
+      if (_keys.Count < _maxKeys)
+      {
+         return;
+      }
+
+      PruneExpiredLocked(now);
+
+      if (_keys.Count >= _maxKeys)
+      {
+         throw new InvalidOperationException($"Asymmetric key provider has reached its maximum capacity of {_maxKeys} keys.");
+      }
+   }
+
+   private int PruneExpiredLocked(DateTimeOffset now)
+   {
+      List<string>? expired = null;
+
+      foreach (var pair in _keys)
+      {
+         var entry = pair.Value;
+
+         if (!entry.IsRevoked && entry.ExpiresAtUtc.HasValue && now >= entry.ExpiresAtUtc.Value)
+         {
+            expired ??= new List<string>(4);
+            expired.Add(pair.Key);
+         }
+      }
+
+      if (expired is null)
+      {
+         return 0;
+      }
+
+      var pruned = 0;
+
+      for (var i = 0; i < expired.Count; i++)
+      {
+         if (_keys.Remove(expired[i], out var entry))
+         {
+            entry.Dispose();
+            pruned++;
+         }
+      }
+
+      return pruned;
    }
 
    private AsymmetricPublicKeyInfo GenerateEcdsa(
@@ -1339,12 +1489,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          ? ExportCompressedP384PublicKey(ecdsa)
          : null;
 
-      _gate.EnterWriteLock();
+      EnterWriteLockOrThrow();
 
       try
       {
-         ObjectDisposedException.ThrowIf(_disposed, this);
-
          if (_keys.TryGetValue(keyId, out var existing))
          {
             if (existing.IsRevoked)
@@ -1356,6 +1504,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             {
                throw new InvalidOperationException($"Cannot overwrite private signing key '{keyId}' with a public-only key.");
             }
+         }
+         else
+         {
+            EnsureCapacityForInsertLocked(now);
          }
 
          if (makeActive)
@@ -1401,12 +1553,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
    {
       var spki = rsa.ExportSubjectPublicKeyInfo();
 
-      _gate.EnterWriteLock();
+      EnterWriteLockOrThrow();
 
       try
       {
-         ObjectDisposedException.ThrowIf(_disposed, this);
-
          if (_keys.TryGetValue(keyId, out var existing))
          {
             if (existing.IsRevoked)
@@ -1418,6 +1568,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             {
                throw new InvalidOperationException($"Cannot overwrite private signing key '{keyId}' with a public-only key.");
             }
+         }
+         else
+         {
+            EnsureCapacityForInsertLocked(now);
          }
 
          if (makeActive)
@@ -1820,12 +1974,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
    {
       var publicKey = mldsa.ExportMLDsaPublicKey();
 
-      _gate.EnterWriteLock();
+      EnterWriteLockOrThrow();
 
       try
       {
-         ObjectDisposedException.ThrowIf(_disposed, this);
-
          if (_keys.TryGetValue(keyId, out var existing))
          {
             if (existing.IsRevoked)
@@ -1837,6 +1989,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             {
                throw new InvalidOperationException($"Cannot overwrite private signing key '{keyId}' with a public-only key.");
             }
+         }
+         else
+         {
+            EnsureCapacityForInsertLocked(now);
          }
 
          if (makeActive)

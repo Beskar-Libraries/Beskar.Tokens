@@ -12,6 +12,7 @@ public sealed class InMemoryRolePermissionStore<TMask> : IRolePermissionStore<TM
    where TMask : struct, IPermissionMask<TMask>
 {
    private readonly IPermissionCatalog<TMask> _catalog;
+   private readonly Lock _tenantBucketGate = new();
    private readonly ConcurrentDictionary<string, RoleEntry> _globalRoles = new(StringComparer.OrdinalIgnoreCase);
    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, RoleEntry>> _tenantRoles = new(StringComparer.Ordinal);
    private int _hasGlobalRoles;
@@ -24,6 +25,8 @@ public sealed class InMemoryRolePermissionStore<TMask> : IRolePermissionStore<TM
       ArgumentNullException.ThrowIfNull(catalog);
       _catalog = catalog;
    }
+
+   internal int TenantBucketCount => _tenantRoles.Count;
 
    /// <inheritdoc />
    public long Revision => Volatile.Read(ref _revision);
@@ -108,11 +111,14 @@ public sealed class InMemoryRolePermissionStore<TMask> : IRolePermissionStore<TM
       }
       else
       {
-         var tenantMap = _tenantRoles.GetOrAdd(
-            tenantId,
-            static _ => new ConcurrentDictionary<string, RoleEntry>(StringComparer.OrdinalIgnoreCase));
-         tenantMap[trimmedRole] = entry;
-         Volatile.Write(ref _hasTenantRoles, 1);
+         lock (_tenantBucketGate)
+         {
+            var tenantMap = _tenantRoles.GetOrAdd(
+               tenantId,
+               static _ => new ConcurrentDictionary<string, RoleEntry>(StringComparer.OrdinalIgnoreCase));
+            tenantMap[trimmedRole] = entry;
+            Volatile.Write(ref _hasTenantRoles, 1);
+         }
       }
 
       Interlocked.Increment(ref _revision);
@@ -133,9 +139,24 @@ public sealed class InMemoryRolePermissionStore<TMask> : IRolePermissionStore<TM
       {
          removed = Volatile.Read(ref _hasGlobalRoles) != 0 && _globalRoles.TryRemove(trimmedRole, out _);
       }
-      else if (Volatile.Read(ref _hasTenantRoles) != 0 && _tenantRoles.TryGetValue(tenantId, out var tenantMap))
+      else if (Volatile.Read(ref _hasTenantRoles) != 0)
       {
-         removed = tenantMap.TryRemove(trimmedRole, out _);
+         lock (_tenantBucketGate)
+         {
+            if (_tenantRoles.TryGetValue(tenantId, out var tenantMap))
+            {
+               removed = tenantMap.TryRemove(trimmedRole, out _);
+
+               if (removed && tenantMap.IsEmpty)
+               {
+                  _tenantRoles.TryRemove(tenantId, out _);
+               }
+            }
+            else
+            {
+               removed = false;
+            }
+         }
       }
       else
       {

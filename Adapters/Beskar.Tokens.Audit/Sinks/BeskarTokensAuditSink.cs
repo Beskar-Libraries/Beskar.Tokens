@@ -246,6 +246,15 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
          {
             _shutdownCts.Dispose();
          }
+         else
+         {
+            _ = _drainTask.ContinueWith(
+               static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+               _shutdownCts,
+               CancellationToken.None,
+               TaskContinuationOptions.ExecuteSynchronously,
+               TaskScheduler.Default);
+         }
 
          return;
       }

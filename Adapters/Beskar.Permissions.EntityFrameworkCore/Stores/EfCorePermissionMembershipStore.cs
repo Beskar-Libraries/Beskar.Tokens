@@ -13,7 +13,7 @@ namespace Beskar.Permissions.EntityFrameworkCore.Stores;
 /// project-local groups, member assignments, and scoped subject/group role bindings across any EF Core provider.
 /// </summary>
 /// <typeparam name="TDbContext">The EF Core <see cref="DbContext"/> hosting the Beskar permissions model.</typeparam>
-public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMembershipStore
+public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMembershipStore, IDisposable
    where TDbContext : DbContext
 {
    private const int MaxGroupHierarchyDepth = 32;
@@ -23,6 +23,7 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
    private readonly IDbContextFactory<TDbContext> _contextFactory;
    private readonly TimeProvider _timeProvider;
    private readonly SemaphoreSlim _hierarchyGate = new(1, 1);
+   private int _disposed;
 
    /// <summary>Initializes a new <see cref="EfCorePermissionMembershipStore{TDbContext}"/>.</summary>
    public EfCorePermissionMembershipStore(
@@ -59,6 +60,7 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
          }
       }
 
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       await _hierarchyGate.WaitAsync(ct).ConfigureAwait(false);
 
       try
@@ -933,6 +935,15 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
       }
 
       return false;
+   }
+
+   /// <summary>Disposes internal synchronization resources held by this store.</summary>
+   public void Dispose()
+   {
+      if (Interlocked.Exchange(ref _disposed, 1) == 0)
+      {
+         _hierarchyGate.Dispose();
+      }
    }
 
    private static PermissionGroupEntity? FindMatchingGroup(List<PermissionGroupEntity> rows, string tenantKey, string groupId)

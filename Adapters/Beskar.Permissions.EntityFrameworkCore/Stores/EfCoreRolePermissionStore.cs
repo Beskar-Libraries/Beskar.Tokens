@@ -11,7 +11,7 @@ namespace Beskar.Permissions.EntityFrameworkCore.Stores;
 /// </summary>
 /// <typeparam name="TMask">The compiled permission mask type.</typeparam>
 /// <typeparam name="TDbContext">The EF Core <see cref="DbContext"/> hosting <see cref="PermissionRoleEntity"/>.</typeparam>
-public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissionStore<TMask>
+public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissionStore<TMask>, IDisposable
    where TMask : struct, IPermissionMask<TMask>
    where TDbContext : DbContext
 {
@@ -25,6 +25,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
    private volatile InMemoryRolePermissionStore<TMask> _mirror;
    private volatile bool _hydrated;
    private long _revision;
+   private int _disposed;
 
    /// <summary>Initializes a new <see cref="EfCoreRolePermissionStore{TMask, TDbContext}"/>.</summary>
    public EfCoreRolePermissionStore(
@@ -103,6 +104,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       var denyCompact = explicitDenyMask.ToCompactString();
       var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
 
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       _writeRefreshGate.Wait();
 
       try
@@ -176,6 +178,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       var denyCompact = explicitDenyMask.ToCompactString();
       var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
 
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       await _writeRefreshGate.WaitAsync(ct).ConfigureAwait(false);
 
       try
@@ -249,6 +252,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       var normalizedRole = trimmedRole.ToUpperInvariant();
       var normalizedTenant = string.IsNullOrEmpty(tenantKey) ? null : tenantKey;
 
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       _writeRefreshGate.Wait();
 
       try
@@ -320,6 +324,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       var normalizedRole = trimmedRole.ToUpperInvariant();
       var normalizedTenant = string.IsNullOrEmpty(tenantKey) ? null : tenantKey;
 
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       await _writeRefreshGate.WaitAsync(ct).ConfigureAwait(false);
 
       try
@@ -381,6 +386,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
    /// <summary>Reloads all persisted role overrides for this permission set from EF Core into a fresh atomic mirror.</summary>
    public async ValueTask RefreshAsync(CancellationToken ct = default)
    {
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       await _writeRefreshGate.WaitAsync(ct).ConfigureAwait(false);
 
       try
@@ -400,6 +406,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
          return;
       }
 
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       _writeRefreshGate.Wait();
 
       try
@@ -479,6 +486,15 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       }
 
       return fresh;
+   }
+
+   /// <summary>Disposes internal synchronization resources held by this store.</summary>
+   public void Dispose()
+   {
+      if (Interlocked.Exchange(ref _disposed, 1) == 0)
+      {
+         _writeRefreshGate.Dispose();
+      }
    }
 
    private static PermissionRoleEntity? FindMatchingRole(

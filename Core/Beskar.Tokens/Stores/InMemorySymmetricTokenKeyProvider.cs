@@ -19,14 +19,16 @@ public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvid
    private readonly Lock _gate = new();
    private readonly Dictionary<string, SymmetricKeySlot> _keys = new(StringComparer.Ordinal);
    private readonly TimeProvider _timeProvider;
+   private readonly int _maxKeys;
    private string? _activeKeyId;
    private int _nextVersion;
    private bool _disposed;
 
    /// <summary>Initializes an empty <see cref="InMemorySymmetricTokenKeyProvider"/>.</summary>
-   public InMemorySymmetricTokenKeyProvider(TimeProvider? timeProvider = null)
+   public InMemorySymmetricTokenKeyProvider(TimeProvider? timeProvider = null, int maxKeys = 4096)
    {
       _timeProvider = timeProvider ?? TimeProvider.System;
+      _maxKeys = Math.Max(16, maxKeys);
    }
 
    /// <summary>Initializes an <see cref="InMemorySymmetricTokenKeyProvider"/> with an initial active symmetric key.</summary>
@@ -34,10 +36,23 @@ public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvid
       string initialKeyId,
       ReadOnlySpan<byte> initialKeyMaterial,
       TimeProvider? timeProvider = null,
-      DateTimeOffset? expiresAtUtc = null)
-      : this(timeProvider)
+      DateTimeOffset? expiresAtUtc = null,
+      int maxKeys = 4096)
+      : this(timeProvider, maxKeys)
    {
       AddOrRotateKey(initialKeyId, initialKeyMaterial, makeActive: true, expiresAtUtc);
+   }
+
+   /// <summary>Gets the current number of tracked key entries (including revoked tombstones).</summary>
+   public int Count
+   {
+      get
+      {
+         lock (_gate)
+         {
+            return _keys.Count;
+         }
+      }
    }
 
    /// <summary>Creates a new provider seeded with a cryptographically random 32-byte or 64-byte active key.</summary>
@@ -80,7 +95,9 @@ public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvid
          throw new ArgumentException("Symmetric key material must be between 32 and 128 bytes.", nameof(keyMaterial));
       }
 
-      if (expiresAtUtc.HasValue && expiresAtUtc.Value <= _timeProvider.GetUtcNow())
+      var now = _timeProvider.GetUtcNow();
+
+      if (expiresAtUtc.HasValue && expiresAtUtc.Value <= now)
       {
          throw new ArgumentOutOfRangeException(nameof(expiresAtUtc), "Key expiry must be in the future.");
       }
@@ -102,6 +119,15 @@ public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvid
                }
 
                CryptographicOperations.ZeroMemory(previous.Bytes);
+            }
+            else if (_keys.Count >= _maxKeys)
+            {
+               PruneExpiredLocked(now);
+
+               if (_keys.Count >= _maxKeys)
+               {
+                  throw new InvalidOperationException($"Symmetric key provider has reached its maximum capacity of {_maxKeys} keys.");
+               }
             }
 
             _keys[keyId] = new SymmetricKeySlot(cloned, expiresAtUtc, isRevoked: false);
@@ -157,6 +183,16 @@ public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvid
             {
                ObjectDisposedException.ThrowIf(_disposed, this);
 
+               if (_keys.Count >= _maxKeys)
+               {
+                  PruneExpiredLocked(now);
+
+                  if (_keys.Count >= _maxKeys)
+                  {
+                     throw new InvalidOperationException($"Symmetric key provider has reached its maximum capacity of {_maxKeys} keys.");
+                  }
+               }
+
                string newKeyId;
 
                do
@@ -206,7 +242,7 @@ public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvid
          }
 
          CryptographicOperations.ZeroMemory(slot.Bytes);
-         slot.IsRevoked = true;
+         _keys[keyId] = new SymmetricKeySlot([], slot.ExpiresAtUtc, isRevoked: true);
 
          if (string.Equals(_activeKeyId, keyId, StringComparison.Ordinal))
          {
@@ -214,6 +250,22 @@ public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvid
          }
 
          return true;
+      }
+   }
+
+   /// <summary>Zeroes and removes all expired non-revoked keys to reclaim memory deterministically.</summary>
+   public int PruneExpiredKeys()
+   {
+      var now = _timeProvider.GetUtcNow();
+
+      lock (_gate)
+      {
+         if (_disposed)
+         {
+            return 0;
+         }
+
+         return PruneExpiredLocked(now);
       }
    }
 
@@ -228,7 +280,7 @@ public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvid
       {
          ObjectDisposedException.ThrowIf(_disposed, this);
 
-         var copy = new InMemorySymmetricTokenKeyProvider(timeProviderOverride ?? _timeProvider);
+         var copy = new InMemorySymmetricTokenKeyProvider(timeProviderOverride ?? _timeProvider, _maxKeys);
 
          foreach (var pair in _keys)
          {
@@ -354,6 +406,48 @@ public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvid
 
          _keys.Clear();
       }
+   }
+
+   private int PruneExpiredLocked(DateTimeOffset now)
+   {
+      List<string>? expired = null;
+
+      foreach (var pair in _keys)
+      {
+         var slot = pair.Value;
+
+         if (!slot.IsRevoked && slot.ExpiresAtUtc.HasValue && now >= slot.ExpiresAtUtc.Value)
+         {
+            expired ??= new List<string>(4);
+            expired.Add(pair.Key);
+         }
+      }
+
+      if (expired is null)
+      {
+         return 0;
+      }
+
+      var pruned = 0;
+
+      for (var i = 0; i < expired.Count; i++)
+      {
+         var expiredId = expired[i];
+
+         if (_keys.Remove(expiredId, out var slot))
+         {
+            CryptographicOperations.ZeroMemory(slot.Bytes);
+
+            if (string.Equals(_activeKeyId, expiredId, StringComparison.Ordinal))
+            {
+               _activeKeyId = null;
+            }
+
+            pruned++;
+         }
+      }
+
+      return pruned;
    }
 
    private static void ValidateKeyIdOrPrefix(string value, string paramName, int maxLength = MaxKeyIdLength)
