@@ -60,8 +60,8 @@ public sealed class InMemoryRolePermissionStore<TMask> : IRolePermissionStore<TM
    /// <inheritdoc />
    public TMask ResolveRoles(ReadOnlySpan<string> roleNames, string? tenantId = null)
    {
-      ResolveRolesWithDenies(roleNames, out var granted, out _, tenantId);
-      return granted;
+      ResolveRolesWithDenies(roleNames, out var granted, out var explicitDenyMask, tenantId);
+      return granted.Except(explicitDenyMask);
    }
 
    /// <inheritdoc />

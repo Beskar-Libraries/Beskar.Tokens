@@ -20,13 +20,13 @@ internal static class PipelinePrincipalOrigin
 
    public static string[] CreateTrackedApiKeyScopes(string[] scopes)
    {
-      var copy = new string[scopes.Length];
-
-      if (scopes.Length > 0)
+      if (scopes.Length == 0)
       {
-         scopes.CopyTo(copy, 0);
+         return [];
       }
 
+      var copy = new string[scopes.Length];
+      scopes.CopyTo(copy, 0);
       ApiKeyScopeArrays.AddOrUpdate(copy, ApiKeyMarker);
       return copy;
    }
@@ -35,7 +35,7 @@ internal static class PipelinePrincipalOrigin
    {
       ApiKeyPrincipals.AddOrUpdate(principal, ApiKeyMarker);
 
-      if (MemoryMarshal.TryGetArray(principal.Scopes, out var segment) && segment.Array is not null)
+      if (MemoryMarshal.TryGetArray(principal.Scopes, out var segment) && segment.Array is { Length: > 0 })
       {
          ApiKeyScopeArrays.AddOrUpdate(segment.Array, ApiKeyMarker);
       }
@@ -60,7 +60,7 @@ internal static class PipelinePrincipalOrigin
       }
 
       return MemoryMarshal.TryGetArray(principal.Scopes, out var segment)
-         && segment.Array is not null
+         && segment.Array is { Length: > 0 }
          && ApiKeyScopeArrays.TryGetValue(segment.Array, out _);
    }
 }

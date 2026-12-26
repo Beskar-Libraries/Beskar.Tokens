@@ -19,6 +19,7 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
    public const int DefaultPruneBatchSize = 1000;
 
    private const int MaxUpsertConflictRetries = 3;
+   private const int SqlInClauseBatchSize = 500;
 
    private readonly IDbContextFactory<TDbContext> _contextFactory;
    private readonly TimeProvider _timeProvider;
@@ -89,6 +90,7 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
          }
          else
          {
+            EnsureElevationEntityMatches(existing, tenantKey, subjectId, normalizedSession, scopeKey);
             existing.Method = resolvedMethod;
             existing.VerifiedAtUtcTicks = now.UtcTicks;
             existing.ExpiresAtUtcTicks = expiresAt.UtcTicks;
@@ -141,15 +143,28 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
       var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
 
       await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-      var rows = await db.Set<MfaElevationEntity>()
-         .AsNoTracking()
-         .Where(e => e.TenantId == tenantKey
-            && e.SubjectId == subjectId
-            && e.ExpiresAtUtcTicks > nowTicks
-            && scopeArray.Contains(e.ScopeKey)
-            && (e.SessionId == string.Empty || (normalizedSession != string.Empty && e.SessionId == normalizedSession)))
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
+      var elevationSet = db.Set<MfaElevationEntity>();
+      var rows = new List<MfaElevationEntity>();
+
+      for (var scopeOffset = 0; scopeOffset < scopeArray.Length; scopeOffset += SqlInClauseBatchSize)
+      {
+         var scopeLen = Math.Min(SqlInClauseBatchSize, scopeArray.Length - scopeOffset);
+         var scopeChunk = scopeOffset == 0 && scopeLen == scopeArray.Length
+            ? scopeArray
+            : scopeArray[scopeOffset..(scopeOffset + scopeLen)];
+
+         var chunkRows = await elevationSet
+            .AsNoTracking()
+            .Where(e => e.TenantId == tenantKey
+               && e.SubjectId == subjectId
+               && e.ExpiresAtUtcTicks > nowTicks
+               && scopeChunk.Contains(e.ScopeKey)
+               && (e.SessionId == string.Empty || (normalizedSession != string.Empty && e.SessionId == normalizedSession)))
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+         rows.AddRange(chunkRows);
+      }
 
       MfaElevationGrant? best = null;
 
@@ -449,6 +464,11 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
             throw new ArgumentException("Identifier cannot contain control characters.", paramName);
          }
       }
+
+      if (PermissionEntityKeyHash.HasUnpairedSurrogates(value.AsSpan()))
+      {
+         throw new ArgumentException("Identifier cannot contain unpaired UTF-16 surrogates.", paramName);
+      }
    }
 
    private static void ValidateMethod(string value)
@@ -464,6 +484,27 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
          {
             throw new ArgumentException("MFA method name cannot contain control characters.", "method");
          }
+      }
+
+      if (PermissionEntityKeyHash.HasUnpairedSurrogates(value.AsSpan()))
+      {
+         throw new ArgumentException("MFA method name cannot contain unpaired UTF-16 surrogates.", "method");
+      }
+   }
+
+   private static void EnsureElevationEntityMatches(
+      MfaElevationEntity entity,
+      string tenantKey,
+      string subjectId,
+      string normalizedSession,
+      string scopeKey)
+   {
+      if (!string.Equals(entity.TenantId, tenantKey, StringComparison.Ordinal)
+         || !string.Equals(entity.SubjectId, subjectId, StringComparison.Ordinal)
+         || !string.Equals(entity.SessionId, normalizedSession, StringComparison.Ordinal)
+         || !string.Equals(entity.ScopeKey, scopeKey, StringComparison.Ordinal))
+      {
+         throw new InvalidOperationException("Persisted MFA elevation entity key mismatch detected.");
       }
    }
 }

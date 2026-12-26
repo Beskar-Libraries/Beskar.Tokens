@@ -11,6 +11,8 @@ namespace Beskar.Permissions.EntityFrameworkCore;
 /// </summary>
 public static class PermissionEntityKeyHash
 {
+   private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
    private const byte RoleTag = 1;
    private const byte GroupTag = 2;
    private const byte GroupMemberTag = 3;
@@ -90,20 +92,71 @@ public static class PermissionEntityKeyHash
       return Compute(MfaElevationTag, hasKind: false, kind: 0, tenantId, subjectId, sessionId, scopeKey);
    }
 
+   internal static bool HasUnpairedSurrogates(ReadOnlySpan<char> value)
+   {
+      for (var i = 0; i < value.Length; i++)
+      {
+         var ch = value[i];
+
+         if (char.IsHighSurrogate(ch))
+         {
+            if (i + 1 >= value.Length || !char.IsLowSurrogate(value[i + 1]))
+            {
+               return true;
+            }
+
+            i++;
+         }
+         else if (char.IsLowSurrogate(ch))
+         {
+            return true;
+         }
+      }
+
+      return false;
+   }
+
+   internal static string ResolveDefaultPermissionSetName(Type maskType)
+   {
+      var fullName = maskType.FullName ?? maskType.Name;
+
+      if (fullName.Length <= 128 && !HasUnpairedSurrogates(fullName.AsSpan()))
+      {
+         return fullName;
+      }
+
+      var suffixHash = Compute(RoleTag, hasKind: false, kind: 0, fullName)[..32];
+      var prefixLen = Math.Min(95, fullName.Length);
+
+      if (prefixLen > 0 && char.IsHighSurrogate(fullName[prefixLen - 1]))
+      {
+         prefixLen--;
+      }
+
+      return string.Concat(fullName.AsSpan(0, prefixLen), "#", suffixHash);
+   }
+
    internal static string NormalizeRoleNameOrdinalIgnoreCase(string value)
    {
       var span = value.AsSpan();
       var changed = false;
 
-      for (var i = 0; i < span.Length; i++)
+      for (var i = 0; i < span.Length;)
       {
-         var ch = span[i];
+         var status = Rune.DecodeFromUtf16(span[i..], out var rune, out var charsConsumed);
 
-         if (NormalizeCharOrdinalIgnoreCase(ch) != ch)
+         if (status == OperationStatus.Done)
          {
-            changed = true;
-            break;
+            var normalized = NormalizeRuneOrdinalIgnoreCase(rune);
+
+            if (normalized != rune)
+            {
+               changed = true;
+               break;
+            }
          }
+
+         i += Math.Max(1, charsConsumed);
       }
 
       if (!changed)
@@ -111,37 +164,59 @@ public static class PermissionEntityKeyHash
          return value;
       }
 
-      return string.Create(span.Length, value, static (dest, src) =>
+      var sb = new StringBuilder(span.Length);
+      Span<char> runeBuf = stackalloc char[2];
+
+      for (var i = 0; i < span.Length;)
       {
-         for (var i = 0; i < src.Length; i++)
+         var status = Rune.DecodeFromUtf16(span[i..], out var rune, out var charsConsumed);
+
+         if (status == OperationStatus.Done)
          {
-            dest[i] = NormalizeCharOrdinalIgnoreCase(src[i]);
+            var normalized = NormalizeRuneOrdinalIgnoreCase(rune);
+            var written = normalized.EncodeToUtf16(runeBuf);
+            sb.Append(runeBuf[..written]);
          }
-      });
+         else
+         {
+            sb.Append(span[i]);
+            charsConsumed = 1;
+         }
+
+         i += Math.Max(1, charsConsumed);
+      }
+
+      return sb.ToString();
    }
 
-   private static char NormalizeCharOrdinalIgnoreCase(char ch)
+   private static Rune NormalizeRuneOrdinalIgnoreCase(Rune rune)
    {
-      if ((uint)(ch - 'a') <= ('z' - 'a'))
+      var value = rune.Value;
+
+      if ((uint)(value - 'a') <= ('z' - 'a'))
       {
-         return (char)(ch - 32);
+         return new Rune(value - 32);
       }
 
-      if (ch < 0x80)
+      if (value < 0x80)
       {
-         return ch;
+         return rune;
       }
 
-      var upper = char.ToUpperInvariant(ch);
+      var upper = Rune.ToUpperInvariant(rune);
 
-      if (upper == ch)
+      if (upper == rune)
       {
-         return ch;
+         return rune;
       }
 
-      ReadOnlySpan<char> original = [ch];
-      ReadOnlySpan<char> candidate = [upper];
-      return original.Equals(candidate, StringComparison.OrdinalIgnoreCase) ? upper : ch;
+      Span<char> originalBuf = stackalloc char[2];
+      Span<char> upperBuf = stackalloc char[2];
+      var origLen = rune.EncodeToUtf16(originalBuf);
+      var upperLen = upper.EncodeToUtf16(upperBuf);
+      return originalBuf[..origLen].Equals(upperBuf[..upperLen], StringComparison.OrdinalIgnoreCase)
+         ? upper
+         : rune;
    }
 
    private static string Compute(byte tag, bool hasKind, byte kind, params ReadOnlySpan<string> parts)
@@ -150,7 +225,7 @@ public static class PermissionEntityKeyHash
 
       for (var i = 0; i < parts.Length; i++)
       {
-         totalLen += 4 + Encoding.UTF8.GetByteCount(parts[i]);
+         totalLen += 4 + StrictUtf8.GetByteCount(parts[i]);
       }
 
       byte[]? rented = null;
@@ -173,13 +248,13 @@ public static class PermissionEntityKeyHash
          for (var i = 0; i < parts.Length; i++)
          {
             var part = parts[i];
-            var byteLen = Encoding.UTF8.GetByteCount(part);
+            var byteLen = StrictUtf8.GetByteCount(part);
             BinaryPrimitives.WriteInt32BigEndian(buffer.Slice(offset, 4), byteLen);
             offset += 4;
 
             if (byteLen > 0)
             {
-               offset += Encoding.UTF8.GetBytes(part.AsSpan(), buffer.Slice(offset, byteLen));
+               offset += StrictUtf8.GetBytes(part.AsSpan(), buffer.Slice(offset, byteLen));
             }
          }
 

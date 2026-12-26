@@ -16,12 +16,19 @@ public static class PipelinesTokenServiceCollectionExtensions
       /// Bridges <see cref="ITokenRevocationProvider"/> onto the registered <see cref="ITokenRevocationStore"/>
       /// (such as <c>MqttTokenRevocationSync</c>) and registers <see cref="CompositePipelineTokenAuthenticator"/> as <see cref="ITokenAuthenticator"/>.
       /// </summary>
-      public IServiceCollection AddBeskarTokensPipelinesBridge(CompositePipelineTokenOptions? options = null)
+      public IServiceCollection AddBeskarTokensPipelinesBridge(
+         CompositePipelineTokenOptions? options = null,
+         TimeSpan? revocationClockSkewGrace = null)
       {
          ArgumentNullException.ThrowIfNull(services);
 
-         services.TryAddSingleton(static sp =>
-            new PipelinesRevocationBridge(sp.GetRequiredService<ITokenRevocationStore>()));
+         if (revocationClockSkewGrace.HasValue && revocationClockSkewGrace.Value < TimeSpan.Zero)
+         {
+            throw new ArgumentOutOfRangeException(nameof(revocationClockSkewGrace), "Clock skew grace cannot be negative.");
+         }
+
+         services.TryAddSingleton(sp =>
+            new PipelinesRevocationBridge(sp.GetRequiredService<ITokenRevocationStore>(), revocationClockSkewGrace));
          services.Replace(ServiceDescriptor.Singleton<ITokenRevocationProvider>(static sp =>
             sp.GetRequiredService<PipelinesRevocationBridge>()));
 

@@ -11,15 +11,30 @@ namespace Beskar.Tokens.Pipelines;
 /// </summary>
 public sealed class PipelinesRevocationBridge : ITokenRevocationProvider
 {
+   /// <summary>Gets the default clock-skew grace window added to revoked token expirations.</summary>
+   public static TimeSpan DefaultClockSkewGrace { get; } = TimeSpan.FromSeconds(30);
+
    private readonly ITokenRevocationStore _revocationStore;
    private readonly MqttTokenRevocationSync? _mqttSync;
+   private readonly TimeSpan _clockSkewGrace;
 
    /// <summary>Initializes a new <see cref="PipelinesRevocationBridge"/>.</summary>
-   public PipelinesRevocationBridge(ITokenRevocationStore revocationStore)
+   public PipelinesRevocationBridge(
+      ITokenRevocationStore revocationStore,
+      TimeSpan? clockSkewGrace = null)
    {
       ArgumentNullException.ThrowIfNull(revocationStore);
+
+      var resolvedGrace = clockSkewGrace ?? DefaultClockSkewGrace;
+
+      if (resolvedGrace < TimeSpan.Zero)
+      {
+         throw new ArgumentOutOfRangeException(nameof(clockSkewGrace), "Clock skew grace cannot be negative.");
+      }
+
       _revocationStore = revocationStore;
       _mqttSync = revocationStore as MqttTokenRevocationSync;
+      _clockSkewGrace = resolvedGrace;
    }
 
    /// <summary>Gets whether the underlying store supports MQTT v5.0 cluster-wide revocation broadcasting.</summary>
@@ -37,7 +52,8 @@ public sealed class PipelinesRevocationBridge : ITokenRevocationProvider
          return;
       }
 
-      _revocationStore.Revoke(tokenId, expiresAtUtc);
+      var effectiveExpiry = ApplyClockSkewGrace(expiresAtUtc);
+      _revocationStore.Revoke(tokenId, effectiveExpiry);
    }
 
    /// <summary>
@@ -53,16 +69,41 @@ public sealed class PipelinesRevocationBridge : ITokenRevocationProvider
          return ValueTask.CompletedTask;
       }
 
+      var effectiveExpiry = ApplyClockSkewGrace(expiresAtUtc);
+
       if (_mqttSync is not null)
       {
-         return _mqttSync.RevokeAndPublishAsync(tokenId, expiresAtUtc, ct);
+         return _mqttSync.RevokeAndPublishAsync(tokenId, effectiveExpiry, ct);
       }
 
-      _revocationStore.Revoke(tokenId, expiresAtUtc);
+      _revocationStore.Revoke(tokenId, effectiveExpiry);
       return ValueTask.CompletedTask;
    }
 
    /// <summary>Deterministically flushes pending background MQTT revocation broadcasts when backed by <see cref="MqttTokenRevocationSync"/>.</summary>
    public ValueTask FlushAsync(CancellationToken ct = default)
       => _mqttSync?.FlushAsync(ct) ?? ValueTask.CompletedTask;
+
+   private DateTimeOffset ApplyClockSkewGrace(DateTimeOffset expiresAtUtc)
+   {
+      var utc = expiresAtUtc.ToUniversalTime();
+      var remainderTicks = utc.UtcTicks % TimeSpan.TicksPerSecond;
+
+      if (remainderTicks > 0)
+      {
+         var ceilDelta = TimeSpan.FromTicks(TimeSpan.TicksPerSecond - remainderTicks);
+         utc = ceilDelta > DateTimeOffset.MaxValue - utc
+            ? DateTimeOffset.MaxValue
+            : utc.Add(ceilDelta);
+      }
+
+      if (_clockSkewGrace == TimeSpan.Zero)
+      {
+         return utc;
+      }
+
+      return _clockSkewGrace > DateTimeOffset.MaxValue - utc
+         ? DateTimeOffset.MaxValue
+         : utc.Add(_clockSkewGrace);
+   }
 }

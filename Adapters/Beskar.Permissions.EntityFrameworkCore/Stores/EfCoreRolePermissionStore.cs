@@ -36,9 +36,18 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       ArgumentNullException.ThrowIfNull(contextFactory);
       ArgumentNullException.ThrowIfNull(catalog);
 
-      var resolvedPermissionSet = string.IsNullOrWhiteSpace(permissionSetName)
-         ? typeof(TMask).FullName ?? typeof(TMask).Name
-         : permissionSetName.Trim();
+      string resolvedPermissionSet;
+
+      if (permissionSetName is null)
+      {
+         resolvedPermissionSet = PermissionEntityKeyHash.ResolveDefaultPermissionSetName(typeof(TMask));
+      }
+      else
+      {
+         ArgumentException.ThrowIfNullOrWhiteSpace(permissionSetName);
+         resolvedPermissionSet = permissionSetName.Trim();
+      }
+
       ValidateIdentifier(resolvedPermissionSet, nameof(permissionSetName));
 
       _contextFactory = contextFactory;
@@ -99,8 +108,9 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       var (trimmedRole, normalizedRole) = ValidateRoleName(roleName);
       var tenantKey = NormalizeTenant(tenantId);
       var normalizedTenant = string.IsNullOrEmpty(tenantKey) ? null : tenantKey;
-      var allowCompact = mask.Except(explicitDenyMask).ToCompactString();
-      var denyCompact = explicitDenyMask.ToCompactString();
+      var effectiveAllow = mask.Except(explicitDenyMask);
+      var allowCompact = ValidatePersistedMask(effectiveAllow, nameof(mask));
+      var denyCompact = ValidatePersistedMask(explicitDenyMask, nameof(explicitDenyMask));
       var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
       var keyHash = PermissionEntityKeyHash.ForRole(_permissionSet, tenantKey, normalizedRole);
 
@@ -108,8 +118,6 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
 
       try
       {
-         EnsureHydratedUnderGate();
-
          for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
          {
             using var db = _contextFactory.CreateDbContext();
@@ -132,6 +140,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
             }
             else
             {
+               EnsureRoleEntityMatches(existing, _permissionSet, tenantKey, normalizedRole);
                existing.RoleName = trimmedRole;
                existing.AllowMaskCompact = allowCompact;
                existing.DenyMaskCompact = denyCompact;
@@ -149,7 +158,11 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
             }
          }
 
-         _mirror.SetRole(trimmedRole, mask, normalizedTenant, explicitDenyMask);
+         if (_hydrated)
+         {
+            _mirror.SetRole(trimmedRole, mask, normalizedTenant, explicitDenyMask);
+         }
+
          Interlocked.Increment(ref _revision);
       }
       finally
@@ -169,8 +182,9 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       var (trimmedRole, normalizedRole) = ValidateRoleName(roleName);
       var tenantKey = NormalizeTenant(tenantId);
       var normalizedTenant = string.IsNullOrEmpty(tenantKey) ? null : tenantKey;
-      var allowCompact = mask.Except(explicitDenyMask).ToCompactString();
-      var denyCompact = explicitDenyMask.ToCompactString();
+      var effectiveAllow = mask.Except(explicitDenyMask);
+      var allowCompact = ValidatePersistedMask(effectiveAllow, nameof(mask));
+      var denyCompact = ValidatePersistedMask(explicitDenyMask, nameof(explicitDenyMask));
       var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
       var keyHash = PermissionEntityKeyHash.ForRole(_permissionSet, tenantKey, normalizedRole);
 
@@ -178,8 +192,6 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
 
       try
       {
-         await EnsureHydratedUnderGateAsync(ct).ConfigureAwait(false);
-
          for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
          {
             await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
@@ -202,6 +214,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
             }
             else
             {
+               EnsureRoleEntityMatches(existing, _permissionSet, tenantKey, normalizedRole);
                existing.RoleName = trimmedRole;
                existing.AllowMaskCompact = allowCompact;
                existing.DenyMaskCompact = denyCompact;
@@ -219,7 +232,11 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
             }
          }
 
-         _mirror.SetRole(trimmedRole, mask, normalizedTenant, explicitDenyMask);
+         if (_hydrated)
+         {
+            _mirror.SetRole(trimmedRole, mask, normalizedTenant, explicitDenyMask);
+         }
+
          Interlocked.Increment(ref _revision);
       }
       finally
@@ -239,6 +256,11 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       }
 
       var trimmedRole = roleName.Trim();
+
+      if (PermissionEntityKeyHash.HasUnpairedSurrogates(trimmedRole.AsSpan()))
+      {
+         return false;
+      }
       var normalizedRole = PermissionEntityKeyHash.NormalizeRoleNameOrdinalIgnoreCase(trimmedRole);
       var normalizedTenant = string.IsNullOrEmpty(tenantKey) ? null : tenantKey;
       var keyHash = PermissionEntityKeyHash.ForRole(_permissionSet, tenantKey, normalizedRole);
@@ -247,8 +269,6 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
 
       try
       {
-         EnsureHydratedUnderGate();
-
          var removedFromDb = false;
 
          for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
@@ -262,6 +282,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
                break;
             }
 
+            EnsureRoleEntityMatches(existing, _permissionSet, tenantKey, normalizedRole);
             set.Remove(existing);
 
             try
@@ -280,7 +301,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
             }
          }
 
-         var removedFromMirror = _mirror.RemoveRole(trimmedRole, normalizedTenant);
+         var removedFromMirror = _hydrated && _mirror.RemoveRole(trimmedRole, normalizedTenant);
 
          if (removedFromDb || removedFromMirror)
          {
@@ -306,6 +327,11 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       }
 
       var trimmedRole = roleName.Trim();
+
+      if (PermissionEntityKeyHash.HasUnpairedSurrogates(trimmedRole.AsSpan()))
+      {
+         return false;
+      }
       var normalizedRole = PermissionEntityKeyHash.NormalizeRoleNameOrdinalIgnoreCase(trimmedRole);
       var normalizedTenant = string.IsNullOrEmpty(tenantKey) ? null : tenantKey;
       var keyHash = PermissionEntityKeyHash.ForRole(_permissionSet, tenantKey, normalizedRole);
@@ -314,8 +340,6 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
 
       try
       {
-         await EnsureHydratedUnderGateAsync(ct).ConfigureAwait(false);
-
          var removedFromDb = false;
 
          for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
@@ -329,6 +353,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
                break;
             }
 
+            EnsureRoleEntityMatches(existing, _permissionSet, tenantKey, normalizedRole);
             set.Remove(existing);
 
             try
@@ -347,7 +372,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
             }
          }
 
-         var removedFromMirror = _mirror.RemoveRole(trimmedRole, normalizedTenant);
+         var removedFromMirror = _hydrated && _mirror.RemoveRole(trimmedRole, normalizedTenant);
 
          if (removedFromDb || removedFromMirror)
          {
@@ -469,6 +494,20 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
    public void Dispose()
       => _writeRefreshGate.Dispose();
 
+   private static string ValidatePersistedMask(TMask mask, string paramName)
+   {
+      var compact = mask.ToCompactString();
+
+      if (compact.Length > 160
+         || !TryParseMaskStrict(compact, out var parsed)
+         || !parsed.Equals(mask))
+      {
+         throw new ArgumentException("Permission mask cannot be serialized as a valid canonical bitmask for this permission set.", paramName);
+      }
+
+      return compact;
+   }
+
    private static bool TryParseMaskStrict(string raw, out TMask mask)
    {
       if (string.IsNullOrEmpty(raw))
@@ -521,6 +560,25 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
          {
             throw new ArgumentException("Identifier cannot contain control characters.", paramName);
          }
+      }
+
+      if (PermissionEntityKeyHash.HasUnpairedSurrogates(value.AsSpan()))
+      {
+         throw new ArgumentException("Identifier cannot contain unpaired UTF-16 surrogates.", paramName);
+      }
+   }
+
+   private static void EnsureRoleEntityMatches(
+      PermissionRoleEntity entity,
+      string permissionSet,
+      string tenantKey,
+      string normalizedRole)
+   {
+      if (!string.Equals(entity.PermissionSet, permissionSet, StringComparison.Ordinal)
+         || !string.Equals(entity.TenantId, tenantKey, StringComparison.Ordinal)
+         || !string.Equals(entity.NormalizedRoleName, normalizedRole, StringComparison.Ordinal))
+      {
+         throw new InvalidOperationException("Persisted role entity key mismatch detected.");
       }
    }
 }

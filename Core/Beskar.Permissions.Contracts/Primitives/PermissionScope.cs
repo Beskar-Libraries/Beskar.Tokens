@@ -301,6 +301,20 @@ public readonly record struct PermissionScope : IEquatable<PermissionScope>, ISp
          {
             return false;
          }
+
+         if (char.IsHighSurrogate(ch))
+         {
+            if (i + 1 >= span.Length || !char.IsLowSurrogate(span[i + 1]))
+            {
+               return false;
+            }
+
+            i++;
+         }
+         else if (char.IsLowSurrogate(ch))
+         {
+            return false;
+         }
       }
 
       return true;

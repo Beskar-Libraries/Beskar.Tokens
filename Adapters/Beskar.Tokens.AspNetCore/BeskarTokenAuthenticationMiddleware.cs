@@ -544,16 +544,19 @@ public sealed class BeskarTokenAuthenticationMiddleware
    {
       ArgumentException.ThrowIfNullOrWhiteSpace(headerName);
 
-      if (string.Equals(headerName, "Authorization", StringComparison.OrdinalIgnoreCase))
+      if (string.Equals(headerName, "Authorization", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(headerName, "Cookie", StringComparison.OrdinalIgnoreCase))
       {
-         throw new ArgumentException("ApiKeyHeaderName cannot be 'Authorization'.", nameof(headerName));
+         throw new ArgumentException("ApiKeyHeaderName cannot be 'Authorization' or 'Cookie'.", nameof(headerName));
       }
 
       for (var i = 0; i < headerName.Length; i++)
       {
          var ch = headerName[i];
 
-         if (ch <= 0x20 || ch >= 0x7F || ch == ':')
+         if (ch <= 0x20
+            || ch >= 0x7F
+            || ch is '(' or ')' or '<' or '>' or '@' or ',' or ';' or ':' or '\\' or '"' or '/' or '[' or ']' or '?' or '=' or '{' or '}')
          {
             throw new ArgumentException("ApiKeyHeaderName must be a valid HTTP header token.", nameof(headerName));
          }

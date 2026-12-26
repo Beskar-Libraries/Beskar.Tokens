@@ -80,11 +80,10 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
             var previousDisplayName = existing?.DisplayName;
             var previousScopeKey = existing?.ScopeKey;
             var previousParent = existing?.ParentGroupId;
-            PermissionGroupEntity targetRow;
 
             if (existing is null)
             {
-               targetRow = new PermissionGroupEntity
+               groupSet.Add(new PermissionGroupEntity
                {
                   KeyHash = keyHash,
                   TenantId = tenantKey,
@@ -93,15 +92,14 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
                   ScopeKey = scope.Value,
                   ParentGroupId = normalizedParent,
                   CreatedAtUtcTicks = nowTicks
-               };
-               groupSet.Add(targetRow);
+               });
             }
             else
             {
+               EnsureGroupEntityMatches(existing, tenantKey, groupId);
                existing.DisplayName = trimmedDisplayName;
                existing.ScopeKey = scope.Value;
                existing.ParentGroupId = normalizedParent;
-               targetRow = existing;
             }
 
             try
@@ -123,25 +121,18 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
 
                if (postCommitViolation is not null)
                {
-                  try
-                  {
-                     if (wasNew)
-                     {
-                        groupSet.Remove(targetRow);
-                     }
-                     else
-                     {
-                        targetRow.DisplayName = previousDisplayName!;
-                        targetRow.ScopeKey = previousScopeKey!;
-                        targetRow.ParentGroupId = previousParent;
-                     }
-
-                     await db.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
-                  }
-                  catch
-                  {
-                     // ignored
-                  }
+                  await RollbackGroupUpsertAsync(
+                     keyHash,
+                     tenantKey,
+                     groupId,
+                     wasNew,
+                     trimmedDisplayName,
+                     scope.Value,
+                     normalizedParent,
+                     previousDisplayName,
+                     previousScopeKey,
+                     previousParent,
+                     postCommitViolation).ConfigureAwait(false);
 
                   throw new InvalidOperationException(postCommitViolation);
                }
@@ -161,7 +152,7 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
    {
       var tenantKey = NormalizeTenant(tenantId);
 
-      if (string.IsNullOrWhiteSpace(groupId))
+      if (string.IsNullOrWhiteSpace(groupId) || PermissionEntityKeyHash.HasUnpairedSurrogates(groupId.AsSpan()))
       {
          return false;
       }
@@ -174,88 +165,95 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
          for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
          {
             await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-            await using var tx = await TryBeginTransactionAsync(db, ct).ConfigureAwait(false);
-            var groupSet = db.Set<PermissionGroupEntity>();
-            var existing = await groupSet.FindAsync([keyHash], ct).ConfigureAwait(false);
-
-            var children = await groupSet
-               .Where(g => g.TenantId == tenantKey && g.ParentGroupId == groupId)
-               .ToListAsync(ct)
-               .ConfigureAwait(false);
-
-            for (var i = 0; i < children.Count; i++)
-            {
-               if (string.Equals(children[i].TenantId, tenantKey, StringComparison.Ordinal)
-                  && string.Equals(children[i].ParentGroupId, groupId, StringComparison.Ordinal))
-               {
-                  children[i].ParentGroupId = null;
-               }
-            }
-
-            var members = await db.Set<PermissionGroupMemberEntity>()
-               .Where(m => m.TenantId == tenantKey && m.GroupId == groupId)
-               .ToListAsync(ct)
-               .ConfigureAwait(false);
-
-            for (var i = 0; i < members.Count; i++)
-            {
-               if (string.Equals(members[i].TenantId, tenantKey, StringComparison.Ordinal)
-                  && string.Equals(members[i].GroupId, groupId, StringComparison.Ordinal))
-               {
-                  db.Set<PermissionGroupMemberEntity>().Remove(members[i]);
-               }
-            }
-
-            var assignments = await db.Set<PermissionRoleAssignmentEntity>()
-               .Where(a => a.TenantId == tenantKey
-                  && a.PrincipalKind == (byte)PermissionPrincipalKind.Group
-                  && a.PrincipalId == groupId)
-               .ToListAsync(ct)
-               .ConfigureAwait(false);
-
-            for (var i = 0; i < assignments.Count; i++)
-            {
-               if (string.Equals(assignments[i].TenantId, tenantKey, StringComparison.Ordinal)
-                  && string.Equals(assignments[i].PrincipalId, groupId, StringComparison.Ordinal))
-               {
-                  db.Set<PermissionRoleAssignmentEntity>().Remove(assignments[i]);
-               }
-            }
-
-            if (db.Model.FindEntityType(typeof(PermissionOverrideEntity)) is not null)
-            {
-               var groupOverrides = await db.Set<PermissionOverrideEntity>()
-                  .Where(o => o.TenantId == tenantKey
-                     && o.PrincipalKind == (byte)PermissionPrincipalKind.Group
-                     && o.PrincipalId == groupId)
-                  .ToListAsync(ct)
-                  .ConfigureAwait(false);
-
-               for (var i = 0; i < groupOverrides.Count; i++)
-               {
-                  if (string.Equals(groupOverrides[i].TenantId, tenantKey, StringComparison.Ordinal)
-                     && string.Equals(groupOverrides[i].PrincipalId, groupId, StringComparison.Ordinal))
-                  {
-                     db.Set<PermissionOverrideEntity>().Remove(groupOverrides[i]);
-                  }
-               }
-            }
-
-            if (existing is not null)
-            {
-               groupSet.Remove(existing);
-            }
+            var strategy = db.Database.CreateExecutionStrategy();
 
             try
             {
-               await db.SaveChangesAsync(ct).ConfigureAwait(false);
-
-               if (tx is not null)
+               return await strategy.ExecuteAsync(async () =>
                {
-                  await tx.CommitAsync(ct).ConfigureAwait(false);
-               }
+                  db.ChangeTracker.Clear();
+                  await using var tx = await TryBeginTransactionAsync(db, ct).ConfigureAwait(false);
+                  var groupSet = db.Set<PermissionGroupEntity>();
+                  var existing = await groupSet.FindAsync([keyHash], ct).ConfigureAwait(false);
 
-               return existing is not null;
+                  var children = await groupSet
+                     .Where(g => g.TenantId == tenantKey && g.ParentGroupId == groupId)
+                     .ToListAsync(ct)
+                     .ConfigureAwait(false);
+
+                  for (var i = 0; i < children.Count; i++)
+                  {
+                     if (string.Equals(children[i].TenantId, tenantKey, StringComparison.Ordinal)
+                        && string.Equals(children[i].ParentGroupId, groupId, StringComparison.Ordinal))
+                     {
+                        children[i].ParentGroupId = null;
+                     }
+                  }
+
+                  var members = await db.Set<PermissionGroupMemberEntity>()
+                     .Where(m => m.TenantId == tenantKey && m.GroupId == groupId)
+                     .ToListAsync(ct)
+                     .ConfigureAwait(false);
+
+                  for (var i = 0; i < members.Count; i++)
+                  {
+                     if (string.Equals(members[i].TenantId, tenantKey, StringComparison.Ordinal)
+                        && string.Equals(members[i].GroupId, groupId, StringComparison.Ordinal))
+                     {
+                        db.Set<PermissionGroupMemberEntity>().Remove(members[i]);
+                     }
+                  }
+
+                  var assignments = await db.Set<PermissionRoleAssignmentEntity>()
+                     .Where(a => a.TenantId == tenantKey
+                        && a.PrincipalKind == (byte)PermissionPrincipalKind.Group
+                        && a.PrincipalId == groupId)
+                     .ToListAsync(ct)
+                     .ConfigureAwait(false);
+
+                  for (var i = 0; i < assignments.Count; i++)
+                  {
+                     if (string.Equals(assignments[i].TenantId, tenantKey, StringComparison.Ordinal)
+                        && string.Equals(assignments[i].PrincipalId, groupId, StringComparison.Ordinal))
+                     {
+                        db.Set<PermissionRoleAssignmentEntity>().Remove(assignments[i]);
+                     }
+                  }
+
+                  if (db.Model.FindEntityType(typeof(PermissionOverrideEntity)) is not null)
+                  {
+                     var groupOverrides = await db.Set<PermissionOverrideEntity>()
+                        .Where(o => o.TenantId == tenantKey
+                           && o.PrincipalKind == (byte)PermissionPrincipalKind.Group
+                           && o.PrincipalId == groupId)
+                        .ToListAsync(ct)
+                        .ConfigureAwait(false);
+
+                     for (var i = 0; i < groupOverrides.Count; i++)
+                     {
+                        if (string.Equals(groupOverrides[i].TenantId, tenantKey, StringComparison.Ordinal)
+                           && string.Equals(groupOverrides[i].PrincipalId, groupId, StringComparison.Ordinal))
+                        {
+                           db.Set<PermissionOverrideEntity>().Remove(groupOverrides[i]);
+                        }
+                     }
+                  }
+
+                  if (existing is not null)
+                  {
+                     EnsureGroupEntityMatches(existing, tenantKey, groupId);
+                     groupSet.Remove(existing);
+                  }
+
+                  await db.SaveChangesAsync(ct).ConfigureAwait(false);
+
+                  if (tx is not null)
+                  {
+                     await tx.CommitAsync(ct).ConfigureAwait(false);
+                  }
+
+                  return existing is not null;
+               }).ConfigureAwait(false);
             }
             catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
             {
@@ -276,7 +274,7 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
    {
       var tenantKey = NormalizeTenant(tenantId);
 
-      if (string.IsNullOrWhiteSpace(groupId))
+      if (string.IsNullOrWhiteSpace(groupId) || PermissionEntityKeyHash.HasUnpairedSurrogates(groupId.AsSpan()))
       {
          return null;
       }
@@ -289,7 +287,13 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
          .FirstOrDefaultAsync(g => g.KeyHash == keyHash, ct)
          .ConfigureAwait(false);
 
-      return row is not null ? ToInfo(row) : null;
+      if (row is not null)
+      {
+         EnsureGroupEntityMatches(row, tenantKey, groupId);
+         return ToInfo(row);
+      }
+
+      return null;
    }
 
    /// <inheritdoc />
@@ -380,6 +384,7 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
             }
             else
             {
+               EnsureGroupMemberEntityMatches(existing, tenantKey, groupId, subjectId);
                existing.AddedAtUtcTicks = now.UtcTicks;
                existing.ExpiresAtUtcTicks = expTicks;
             }
@@ -410,7 +415,10 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
    {
       var tenantKey = NormalizeTenant(tenantId);
 
-      if (string.IsNullOrWhiteSpace(groupId) || string.IsNullOrWhiteSpace(subjectId))
+      if (string.IsNullOrWhiteSpace(groupId)
+         || string.IsNullOrWhiteSpace(subjectId)
+         || PermissionEntityKeyHash.HasUnpairedSurrogates(groupId.AsSpan())
+         || PermissionEntityKeyHash.HasUnpairedSurrogates(subjectId.AsSpan()))
       {
          return false;
       }
@@ -428,6 +436,7 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
             return false;
          }
 
+         EnsureGroupMemberEntityMatches(existing, tenantKey, groupId, subjectId);
          set.Remove(existing);
 
          try
@@ -438,6 +447,10 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
          catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
          {
             continue;
+         }
+         catch (DbUpdateConcurrencyException)
+         {
+            return false;
          }
       }
 
@@ -612,6 +625,52 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
             }
          }
 
+         HashSet<string>? unmappedStillActive = null;
+         List<string>? unmappedMemberKeys = null;
+
+         for (var i = 0; i < directMemberships.Count; i++)
+         {
+            var m = directMemberships[i];
+
+            if (string.Equals(m.TenantId, tenantKey, StringComparison.Ordinal)
+               && string.Equals(m.SubjectId, subjectId, StringComparison.Ordinal)
+               && !groupMap.ContainsKey(m.GroupId))
+            {
+               unmappedMemberKeys ??= new List<string>(4);
+               unmappedMemberKeys.Add(m.KeyHash);
+            }
+         }
+
+         if (unmappedMemberKeys is not null)
+         {
+            unmappedStillActive = new HashSet<string>(StringComparer.Ordinal);
+            var keyArr = unmappedMemberKeys.ToArray();
+
+            for (var offset = 0; offset < keyArr.Length; offset += SqlInClauseBatchSize)
+            {
+               var len = Math.Min(SqlInClauseBatchSize, keyArr.Length - offset);
+               var chunk = offset == 0 && len == keyArr.Length ? keyArr : keyArr[offset..(offset + len)];
+
+               var confirmed = await db.Set<PermissionGroupMemberEntity>()
+                  .AsNoTracking()
+                  .Where(m => chunk.Contains(m.KeyHash)
+                     && (m.ExpiresAtUtcTicks == null || m.ExpiresAtUtcTicks > nowTicks))
+                  .ToListAsync(ct)
+                  .ConfigureAwait(false);
+
+               for (var i = 0; i < confirmed.Count; i++)
+               {
+                  var row = confirmed[i];
+
+                  if (string.Equals(row.TenantId, tenantKey, StringComparison.Ordinal)
+                     && string.Equals(row.SubjectId, subjectId, StringComparison.Ordinal))
+                  {
+                     unmappedStillActive.Add(row.GroupId);
+                  }
+               }
+            }
+         }
+
          var queue = new Queue<(string GroupId, int Depth)>();
 
          for (var i = 0; i < directMemberships.Count; i++)
@@ -624,9 +683,14 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
                continue;
             }
 
-            if (groupMap.TryGetValue(m.GroupId, out var groupRow)
-               && !string.IsNullOrEmpty(groupRow.ScopeKey)
-               && !scopeSet.Contains(groupRow.ScopeKey))
+            if (groupMap.TryGetValue(m.GroupId, out var groupRow))
+            {
+               if (!string.IsNullOrEmpty(groupRow.ScopeKey) && !scopeSet.Contains(groupRow.ScopeKey))
+               {
+                  continue;
+               }
+            }
+            else if (unmappedStillActive is null || !unmappedStillActive.Contains(m.GroupId))
             {
                continue;
             }
@@ -735,7 +799,7 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
          roles.Count == 0 ? [] : [.. roles]);
    }
 
-   private async ValueTask ValidateHierarchyBoundsAsync(
+   private static async ValueTask ValidateHierarchyBoundsAsync(
       DbSet<PermissionGroupEntity> groupSet,
       string tenantKey,
       string groupId,
@@ -866,6 +930,79 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
       }
    }
 
+   private async ValueTask RollbackGroupUpsertAsync(
+      string keyHash,
+      string tenantKey,
+      string groupId,
+      bool wasNew,
+      string writtenDisplayName,
+      string writtenScopeKey,
+      string writtenParent,
+      string? previousDisplayName,
+      string? previousScopeKey,
+      string? previousParent,
+      string postCommitViolation)
+   {
+      Exception? lastRollbackException = null;
+
+      for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
+      {
+         try
+         {
+            await using var rollbackDb = await _contextFactory.CreateDbContextAsync(CancellationToken.None).ConfigureAwait(false);
+            var set = rollbackDb.Set<PermissionGroupEntity>();
+            var current = await set.FindAsync([keyHash], CancellationToken.None).ConfigureAwait(false);
+
+            if (current is null)
+            {
+               return;
+            }
+
+            EnsureGroupEntityMatches(current, tenantKey, groupId);
+
+            if (!string.Equals(current.ParentGroupId, writtenParent, StringComparison.Ordinal))
+            {
+               return;
+            }
+
+            if (wasNew)
+            {
+               set.Remove(current);
+            }
+            else
+            {
+               if (string.Equals(current.DisplayName, writtenDisplayName, StringComparison.Ordinal))
+               {
+                  current.DisplayName = previousDisplayName!;
+               }
+
+               if (string.Equals(current.ScopeKey, writtenScopeKey, StringComparison.Ordinal))
+               {
+                  current.ScopeKey = previousScopeKey!;
+               }
+
+               current.ParentGroupId = previousParent;
+            }
+
+            await rollbackDb.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
+            return;
+         }
+         catch (DbUpdateConcurrencyException ex) when (attempt < MaxUpsertConflictRetries - 1)
+         {
+            lastRollbackException = ex;
+         }
+         catch (Exception ex)
+         {
+            lastRollbackException = ex;
+            break;
+         }
+      }
+
+      throw new InvalidOperationException(
+         $"{postCommitViolation} Compensating rollback of group '{groupId}' also failed.",
+         lastRollbackException);
+   }
+
    private async ValueTask AssignRoleCoreAsync(
       PermissionPrincipalKind kind,
       string principalId,
@@ -922,6 +1059,7 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
             }
             else
             {
+               EnsureRoleAssignmentEntityMatches(existing, tenantKey, kindByte, principalId, scopeKey, normalizedRole);
                existing.RoleName = trimmedRole;
                existing.AssignedAtUtcTicks = now.UtcTicks;
                existing.ExpiresAtUtcTicks = expTicks;
@@ -957,7 +1095,10 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
    {
       var tenantKey = NormalizeTenant(tenantId);
 
-      if (string.IsNullOrWhiteSpace(principalId) || string.IsNullOrWhiteSpace(roleName))
+      if (string.IsNullOrWhiteSpace(principalId)
+         || string.IsNullOrWhiteSpace(roleName)
+         || PermissionEntityKeyHash.HasUnpairedSurrogates(principalId.AsSpan())
+         || PermissionEntityKeyHash.HasUnpairedSurrogates(roleName.AsSpan()))
       {
          return false;
       }
@@ -978,6 +1119,7 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
             return false;
          }
 
+         EnsureRoleAssignmentEntityMatches(existing, tenantKey, kindByte, principalId, scopeKey, normalizedRole);
          set.Remove(existing);
 
          try
@@ -988,6 +1130,10 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
          catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
          {
             continue;
+         }
+         catch (DbUpdateConcurrencyException)
+         {
+            return false;
          }
       }
 
@@ -1069,6 +1215,11 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
          }
       }
 
+      if (PermissionEntityKeyHash.HasUnpairedSurrogates(trimmed.AsSpan()))
+      {
+         throw new ArgumentException("Display name cannot contain unpaired UTF-16 surrogates.", nameof(displayName));
+      }
+
       return trimmed;
    }
 
@@ -1102,6 +1253,52 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
          {
             throw new ArgumentException("Identifier cannot contain control characters.", paramName);
          }
+      }
+
+      if (PermissionEntityKeyHash.HasUnpairedSurrogates(value.AsSpan()))
+      {
+         throw new ArgumentException("Identifier cannot contain unpaired UTF-16 surrogates.", paramName);
+      }
+   }
+
+   private static void EnsureGroupEntityMatches(PermissionGroupEntity entity, string tenantKey, string groupId)
+   {
+      if (!string.Equals(entity.TenantId, tenantKey, StringComparison.Ordinal)
+         || !string.Equals(entity.GroupId, groupId, StringComparison.Ordinal))
+      {
+         throw new InvalidOperationException("Persisted group entity key mismatch detected.");
+      }
+   }
+
+   private static void EnsureGroupMemberEntityMatches(
+      PermissionGroupMemberEntity entity,
+      string tenantKey,
+      string groupId,
+      string subjectId)
+   {
+      if (!string.Equals(entity.TenantId, tenantKey, StringComparison.Ordinal)
+         || !string.Equals(entity.GroupId, groupId, StringComparison.Ordinal)
+         || !string.Equals(entity.SubjectId, subjectId, StringComparison.Ordinal))
+      {
+         throw new InvalidOperationException("Persisted group membership entity key mismatch detected.");
+      }
+   }
+
+   private static void EnsureRoleAssignmentEntityMatches(
+      PermissionRoleAssignmentEntity entity,
+      string tenantKey,
+      byte principalKind,
+      string principalId,
+      string scopeKey,
+      string normalizedRole)
+   {
+      if (!string.Equals(entity.TenantId, tenantKey, StringComparison.Ordinal)
+         || entity.PrincipalKind != principalKind
+         || !string.Equals(entity.PrincipalId, principalId, StringComparison.Ordinal)
+         || !string.Equals(entity.ScopeKey, scopeKey, StringComparison.Ordinal)
+         || !string.Equals(entity.NormalizedRoleName, normalizedRole, StringComparison.Ordinal))
+      {
+         throw new InvalidOperationException("Persisted role assignment entity key mismatch detected.");
       }
    }
 }

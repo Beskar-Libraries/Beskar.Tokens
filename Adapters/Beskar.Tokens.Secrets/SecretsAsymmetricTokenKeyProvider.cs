@@ -183,27 +183,33 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
                return new(TokenError.KeyNotFound(new string(keyId)));
             }
 
-            for (var i = 0; i < pubKeys.Count; i++)
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-               var info = pubKeys[i];
+               var keysToScan = attempt == 0 ? pubKeys : _signingKeyRing.ExportPublicKeys(_keyName);
 
-               if (info.Version == version)
+               for (var i = 0; i < keysToScan.Count; i++)
                {
-                  if (info.State == KeyVersionState.Revoked)
-                  {
-                     return new(TokenError.KeyRevoked(new string(keyId)));
-                  }
+                  var info = keysToScan[i];
 
-                  if (info.ExpiresAt is { } expiresAt && now >= expiresAt)
+                  if (info.Version == version)
                   {
-                     return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Key '{new string(keyId)}' has expired."));
-                  }
+                     if (info.State == KeyVersionState.Revoked)
+                     {
+                        return new(TokenError.KeyRevoked(new string(keyId)));
+                     }
 
-                  break;
+                     if (info.ExpiresAt is { } expiresAt && now >= expiresAt)
+                     {
+                        return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Key '{new string(keyId)}' has expired."));
+                     }
+
+                     return VerifyVersionedSignature(signingAlg, version, data, signature);
+                  }
                }
             }
 
-            return VerifyVersionedSignature(signingAlg, version, data, signature);
+            var probe = VerifyVersionedSignature(signingAlg, version, ReadOnlySpan<byte>.Empty, signature);
+            return probe.Failed ? probe : new(TokenError.InvalidSignature());
          }
 
          for (var i = pubKeys.Count - 1; i >= 0; i--)
@@ -556,6 +562,11 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
       var parameters = ecdsa.ExportParameters(includePrivateParameters: false);
       var x = parameters.Q.X ?? throw new CryptographicException("ECDSA P-384 public key X coordinate is missing.");
       var y = parameters.Q.Y ?? throw new CryptographicException("ECDSA P-384 public key Y coordinate is missing.");
+
+      if (y.Length is 0 or > 48)
+      {
+         throw new CryptographicException("ECDSA P-384 public key Y coordinate length is invalid.");
+      }
 
       var compressed = new byte[49];
       compressed[0] = (byte)((y[^1] & 1) == 0 ? 0x02 : 0x03);

@@ -197,7 +197,9 @@ public sealed class PermissionPolicyEngine<TMask>
                EvaluatedAtUtc: now);
          }
 
-         if (request.MfaElevationExpiresAtUtc.HasValue && request.MfaElevationExpiresAtUtc.Value <= now)
+         if (request.MfaElevationExpiresAtUtc.HasValue
+            && (request.MfaElevationExpiresAtUtc.Value <= now
+               || request.MfaElevationExpiresAtUtc.Value <= request.MfaVerifiedAtUtc.Value))
          {
             return new(
                IsAllowed: false,

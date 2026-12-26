@@ -101,6 +101,25 @@ public sealed class ScopedPermissionEvaluator<TMask> : IScopedPermissionEvaluato
          };
       }
 
+      if (!string.IsNullOrEmpty(request.TenantId) && !IsValidTenantIdentifier(request.TenantId))
+      {
+         var mismatchTarget = string.Equals(request.TenantId, "__invalid_tenant__", StringComparison.Ordinal)
+            ? "__invalid_tenant_alt__"
+            : "__invalid_tenant__";
+
+         return new PermissionEvaluationRequest<TMask>
+         {
+            IsAuthenticated = true,
+            SubjectId = request.SubjectId,
+            TenantId = request.TenantId,
+            TargetTenantId = mismatchTarget,
+            RequiredMask = request.RequiredMask,
+            Mode = request.Mode,
+            Resource = request.Resource,
+            Action = request.Action
+         };
+      }
+
       var scopeHierarchy = request.ScopeHierarchy is { Length: > 0 }
          ? request.ScopeHierarchy
          : [PermissionScope.Global];
@@ -111,16 +130,19 @@ public sealed class ScopedPermissionEvaluator<TMask> : IScopedPermissionEvaluato
          ? await _membershipStore.ResolveMembershipsAsync(request.SubjectId, request.TenantId, scopeHierarchy, ct).ConfigureAwait(false)
          : ResolvedSubjectMemberships.Empty;
 
+      var memberGroups = memberships.GroupIds ?? [];
+      var memberRoles = memberships.RoleNames ?? [];
+
       var tokenRoles = request.TokenRoles ?? [];
       _roleStore.ResolveRolesWithDenies(tokenRoles, out var tokenRoleGrants, out var tokenRoleDenies, request.TenantId);
-      _roleStore.ResolveRolesWithDenies(memberships.RoleNames, out var memberRoleGrants, out var memberRoleDenies, request.TenantId);
+      _roleStore.ResolveRolesWithDenies(memberRoles, out var memberRoleGrants, out var memberRoleDenies, request.TenantId);
 
       var overrides = request.ResolveSubjectDirectoryPermissions
          && _overrideStore is not null
-         && (!string.IsNullOrWhiteSpace(request.SubjectId) || memberships.GroupIds.Length > 0)
+         && (!string.IsNullOrWhiteSpace(request.SubjectId) || memberGroups.Length > 0)
          ? await _overrideStore.ResolveOverridesAsync(
             request.SubjectId ?? string.Empty,
-            memberships.GroupIds,
+            memberGroups,
             request.TenantId,
             scopeHierarchy,
             ct).ConfigureAwait(false)
@@ -153,7 +175,7 @@ public sealed class ScopedPermissionEvaluator<TMask> : IScopedPermissionEvaluato
          && request.AttenuateByTokenScopes
          && hasExplicitScopes
          && tokenRoles.Length == 0
-         && memberships.RoleNames.Length == 0
+         && memberRoles.Length == 0
          && combinedGrants.IsEmpty)
       {
          combinedGrants = scopeMask;
@@ -210,5 +232,39 @@ public sealed class ScopedPermissionEvaluator<TMask> : IScopedPermissionEvaluato
          Resource = request.Resource,
          Action = request.Action
       };
+   }
+
+   private static bool IsValidTenantIdentifier(string tenantId)
+   {
+      if (string.IsNullOrWhiteSpace(tenantId) || tenantId.Length > 128)
+      {
+         return false;
+      }
+
+      for (var i = 0; i < tenantId.Length; i++)
+      {
+         var ch = tenantId[i];
+
+         if (char.IsControl(ch))
+         {
+            return false;
+         }
+
+         if (char.IsHighSurrogate(ch))
+         {
+            if (i + 1 >= tenantId.Length || !char.IsLowSurrogate(tenantId[i + 1]))
+            {
+               return false;
+            }
+
+            i++;
+         }
+         else if (char.IsLowSurrogate(ch))
+         {
+            return false;
+         }
+      }
+
+      return true;
    }
 }

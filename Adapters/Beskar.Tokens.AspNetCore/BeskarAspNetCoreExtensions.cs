@@ -165,16 +165,21 @@ public static class BeskarAspNetCoreExtensions
 
       var engine = httpContext.RequestServices.GetRequiredService<PermissionPolicyEngine<TMask>>();
       var targetTenantId = targetTenantResolver?.Invoke(httpContext);
+      var missingResolvedTargetTenant = targetTenantResolver is not null && string.IsNullOrWhiteSpace(targetTenantId);
 
-      if (!string.IsNullOrEmpty(targetTenantId)
-         && !string.Equals(auth.TenantId, targetTenantId, StringComparison.Ordinal))
+      if (missingResolvedTargetTenant
+         || (!string.IsNullOrEmpty(targetTenantId)
+            && !string.Equals(auth.TenantId, targetTenantId, StringComparison.Ordinal)))
       {
+         var mismatchTarget = missingResolvedTargetTenant
+            ? CreateForcedTenantMismatchTarget(auth.TenantId)
+            : targetTenantId;
          var mismatchReq = new PermissionEvaluationRequest<TMask>
          {
             IsAuthenticated = true,
             SubjectId = auth.SubjectId,
             TenantId = auth.TenantId,
-            TargetTenantId = targetTenantId,
+            TargetTenantId = mismatchTarget,
             RequiredMask = requiredMask,
             Mode = mode,
             Resource = resource ?? httpContext.Request.Path.Value,
@@ -244,7 +249,20 @@ public static class BeskarAspNetCoreExtensions
       {
          if (!string.IsNullOrEmpty(auth.TenantId) && !IsValidTenantIdentifier(auth.TenantId))
          {
-            return CreateForbiddenResult(httpContext, PermissionDenyReason.TenantMismatch);
+            var invalidTenantReq = new PermissionEvaluationRequest<TMask>
+            {
+               IsAuthenticated = true,
+               SubjectId = auth.SubjectId,
+               TenantId = auth.TenantId,
+               TargetTenantId = CreateForcedTenantMismatchTarget(auth.TenantId),
+               RequiredMask = requiredMask,
+               Mode = mode,
+               Resource = resource ?? httpContext.Request.Path.Value,
+               Action = httpContext.Request.Method
+            };
+
+            var invalidTenantDecision = engine.Evaluate(in invalidTenantReq);
+            return CreateForbiddenResult(httpContext, invalidTenantDecision.DenyReason);
          }
 
          var roleStore = httpContext.RequestServices.GetRequiredService<IRolePermissionStore<TMask>>();
@@ -264,13 +282,16 @@ public static class BeskarAspNetCoreExtensions
             ? await membershipStore.ResolveMembershipsAsync(auth.SubjectId, auth.TenantId, scopeHierarchy, httpContext.RequestAborted).ConfigureAwait(false)
             : ResolvedSubjectMemberships.Empty;
 
-         roleStore.ResolveRolesWithDenies(roles, out var tokenRoleMask, out var tokenRoleDenies, auth.TenantId);
-         roleStore.ResolveRolesWithDenies(memberships.RoleNames, out var memberRoleMask, out var memberRoleDenies, auth.TenantId);
+         var memberGroups = memberships.GroupIds ?? [];
+         var memberRoles = memberships.RoleNames ?? [];
 
-         var overrides = overrideStore is not null && (!string.IsNullOrWhiteSpace(auth.SubjectId) || memberships.GroupIds.Length > 0)
+         roleStore.ResolveRolesWithDenies(roles, out var tokenRoleMask, out var tokenRoleDenies, auth.TenantId);
+         roleStore.ResolveRolesWithDenies(memberRoles, out var memberRoleMask, out var memberRoleDenies, auth.TenantId);
+
+         var overrides = overrideStore is not null && (!string.IsNullOrWhiteSpace(auth.SubjectId) || memberGroups.Length > 0)
             ? await overrideStore.ResolveOverridesAsync(
                auth.SubjectId ?? string.Empty,
-               memberships.GroupIds,
+               memberGroups,
                auth.TenantId,
                scopeHierarchy,
                httpContext.RequestAborted).ConfigureAwait(false)
@@ -286,7 +307,7 @@ public static class BeskarAspNetCoreExtensions
          else if (treatTokenScopesAsGrants
             && hasScopes
             && roles.Length == 0
-            && memberships.RoleNames.Length == 0
+            && memberRoles.Length == 0
             && granted.IsEmpty)
          {
             granted = scopeMask;
@@ -349,6 +370,11 @@ public static class BeskarAspNetCoreExtensions
       return await next(invocationContext).ConfigureAwait(false);
    }
 
+   private static string CreateForcedTenantMismatchTarget(string? actualTenantId)
+      => string.Equals(actualTenantId, "__invalid_tenant__", StringComparison.Ordinal)
+         ? "__invalid_tenant_alt__"
+         : "__invalid_tenant__";
+
    private static bool IsValidTenantIdentifier(string tenantId)
    {
       if (string.IsNullOrWhiteSpace(tenantId) || tenantId.Length > 128)
@@ -358,7 +384,23 @@ public static class BeskarAspNetCoreExtensions
 
       for (var i = 0; i < tenantId.Length; i++)
       {
-         if (char.IsControl(tenantId[i]))
+         var ch = tenantId[i];
+
+         if (char.IsControl(ch))
+         {
+            return false;
+         }
+
+         if (char.IsHighSurrogate(ch))
+         {
+            if (i + 1 >= tenantId.Length || !char.IsLowSurrogate(tenantId[i + 1]))
+            {
+               return false;
+            }
+
+            i++;
+         }
+         else if (char.IsLowSurrogate(ch))
          {
             return false;
          }

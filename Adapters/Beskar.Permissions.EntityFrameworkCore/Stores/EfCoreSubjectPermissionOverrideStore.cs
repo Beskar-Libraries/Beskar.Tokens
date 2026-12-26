@@ -35,9 +35,18 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
    {
       ArgumentNullException.ThrowIfNull(contextFactory);
 
-      var resolvedPermissionSet = string.IsNullOrWhiteSpace(permissionSetName)
-         ? typeof(TMask).FullName ?? typeof(TMask).Name
-         : permissionSetName.Trim();
+      string resolvedPermissionSet;
+
+      if (permissionSetName is null)
+      {
+         resolvedPermissionSet = PermissionEntityKeyHash.ResolveDefaultPermissionSetName(typeof(TMask));
+      }
+      else
+      {
+         ArgumentException.ThrowIfNullOrWhiteSpace(permissionSetName);
+         resolvedPermissionSet = permissionSetName.Trim();
+      }
+
       ValidateIdentifier(resolvedPermissionSet, nameof(permissionSetName));
 
       _contextFactory = contextFactory;
@@ -233,8 +242,8 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
       var scopeKey = scope.Value;
       var kindByte = (byte)kind;
       var isClearing = additionalGrants.IsEmpty && explicitDenies.IsEmpty;
-      var allowCompact = isClearing ? string.Empty : additionalGrants.ToCompactString();
-      var denyCompact = isClearing ? string.Empty : explicitDenies.ToCompactString();
+      var allowCompact = isClearing ? string.Empty : ValidatePersistedMask(additionalGrants, nameof(additionalGrants));
+      var denyCompact = isClearing ? string.Empty : ValidatePersistedMask(explicitDenies, nameof(explicitDenies));
       long? expTicks = expiresAtUtc?.UtcTicks;
       var keyHash = PermissionEntityKeyHash.ForOverride(_permissionSet, tenantKey, kindByte, principalId, scopeKey);
 
@@ -248,6 +257,7 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
          {
             if (existing is not null)
             {
+               EnsureOverrideEntityMatches(existing, _permissionSet, tenantKey, kindByte, principalId, scopeKey);
                set.Remove(existing);
 
                try
@@ -287,6 +297,7 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
          }
          else
          {
+            EnsureOverrideEntityMatches(existing, _permissionSet, tenantKey, kindByte, principalId, scopeKey);
             existing.AllowMaskCompact = allowCompact;
             existing.DenyMaskCompact = denyCompact;
             existing.Reason = reason;
@@ -316,7 +327,7 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
    {
       var tenantKey = NormalizeTenant(tenantId);
 
-      if (string.IsNullOrWhiteSpace(principalId))
+      if (string.IsNullOrWhiteSpace(principalId) || PermissionEntityKeyHash.HasUnpairedSurrogates(principalId.AsSpan()))
       {
          return false;
       }
@@ -336,6 +347,7 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
             return false;
          }
 
+         EnsureOverrideEntityMatches(existing, _permissionSet, tenantKey, kindByte, principalId, scopeKey);
          set.Remove(existing);
 
          try
@@ -355,6 +367,20 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
       }
 
       return false;
+   }
+
+   private static string ValidatePersistedMask(TMask mask, string paramName)
+   {
+      var compact = mask.ToCompactString();
+
+      if (compact.Length > 160
+         || !TryParseMaskStrict(compact, out var parsed)
+         || !parsed.Equals(mask))
+      {
+         throw new ArgumentException("Permission mask cannot be serialized as a valid canonical bitmask for this permission set.", paramName);
+      }
+
+      return compact;
    }
 
    private static bool TryParseMaskStrict(string raw, out TMask mask)
@@ -413,6 +439,11 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
             throw new ArgumentException("Override reason cannot contain control characters.", nameof(reason));
          }
       }
+
+      if (PermissionEntityKeyHash.HasUnpairedSurrogates(reason.AsSpan()))
+      {
+         throw new ArgumentException("Override reason cannot contain unpaired UTF-16 surrogates.", nameof(reason));
+      }
    }
 
    private static void ValidateIdentifier(string value, string paramName)
@@ -430,6 +461,29 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
          {
             throw new ArgumentException("Identifier cannot contain control characters.", paramName);
          }
+      }
+
+      if (PermissionEntityKeyHash.HasUnpairedSurrogates(value.AsSpan()))
+      {
+         throw new ArgumentException("Identifier cannot contain unpaired UTF-16 surrogates.", paramName);
+      }
+   }
+
+   private static void EnsureOverrideEntityMatches(
+      PermissionOverrideEntity entity,
+      string permissionSet,
+      string tenantKey,
+      byte principalKind,
+      string principalId,
+      string scopeKey)
+   {
+      if (!string.Equals(entity.PermissionSet, permissionSet, StringComparison.Ordinal)
+         || !string.Equals(entity.TenantId, tenantKey, StringComparison.Ordinal)
+         || entity.PrincipalKind != principalKind
+         || !string.Equals(entity.PrincipalId, principalId, StringComparison.Ordinal)
+         || !string.Equals(entity.ScopeKey, scopeKey, StringComparison.Ordinal))
+      {
+         throw new InvalidOperationException("Persisted permission override entity key mismatch detected.");
       }
    }
 }

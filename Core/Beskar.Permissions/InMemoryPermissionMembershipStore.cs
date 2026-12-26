@@ -164,6 +164,8 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
 
          if (tenant.ChildrenByParent.Remove(groupId, out var children))
          {
+            removed = true;
+
             foreach (var childId in children)
             {
                if (tenant.Groups.TryGetValue(childId, out var childEntry))
@@ -175,6 +177,8 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
 
          if (tenant.GroupMembers.Remove(groupId, out var memberSubjects))
          {
+            removed = true;
+
             foreach (var subjectId in memberSubjects)
             {
                if (tenant.SubjectGroups.TryGetValue(subjectId, out var subjectGroups))
@@ -194,6 +198,8 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
 
          if (tenant.RoleAssignmentsByPrincipal.Remove(new PrincipalKey(PermissionPrincipalKind.Group, groupId), out var groupRoles))
          {
+            removed = true;
+
             foreach (var roleEntry in groupRoles.Values)
             {
                if (roleEntry.ExpiresAtUtc.HasValue)
