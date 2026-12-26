@@ -5,6 +5,7 @@ using Beskar.Permissions.Contracts.Enums;
 using Beskar.Permissions.Contracts.Interfaces;
 using Beskar.Permissions.Contracts.Models;
 using Beskar.Permissions.Contracts.Primitives;
+using Beskar.Tokens.Contracts.Enums;
 using Beskar.Tokens.Contracts.Interfaces;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -79,7 +80,8 @@ public static class BeskarAspNetCoreExtensions
          TimeSpan? maxMfaAge = null,
          string? resource = null,
          Func<HttpContext, string?>? targetTenantResolver = null,
-         Func<HttpContext, PermissionScope[]>? scopeResolver = null)
+         Func<HttpContext, PermissionScope[]>? scopeResolver = null,
+         bool treatTokenScopesAsGrants = false)
          where TMask : struct, IPermissionMask<TMask>
       {
          ArgumentNullException.ThrowIfNull(builder);
@@ -94,7 +96,8 @@ public static class BeskarAspNetCoreExtensions
                maxMfaAge,
                resource,
                targetTenantResolver,
-               scopeResolver));
+               scopeResolver,
+               treatTokenScopesAsGrants));
       }
    }
 
@@ -112,7 +115,8 @@ public static class BeskarAspNetCoreExtensions
          TimeSpan? maxMfaAge = null,
          string? resource = null,
          Func<HttpContext, string?>? targetTenantResolver = null,
-         Func<HttpContext, PermissionScope[]>? scopeResolver = null)
+         Func<HttpContext, PermissionScope[]>? scopeResolver = null,
+         bool treatTokenScopesAsGrants = false)
          where TMask : struct, IPermissionMask<TMask>
       {
          ArgumentNullException.ThrowIfNull(group);
@@ -127,7 +131,8 @@ public static class BeskarAspNetCoreExtensions
                maxMfaAge,
                resource,
                targetTenantResolver,
-               scopeResolver));
+               scopeResolver,
+               treatTokenScopesAsGrants));
       }
    }
 
@@ -140,7 +145,8 @@ public static class BeskarAspNetCoreExtensions
       TimeSpan? maxMfaAge,
       string? resource,
       Func<HttpContext, string?>? targetTenantResolver,
-      Func<HttpContext, PermissionScope[]>? scopeResolver)
+      Func<HttpContext, PermissionScope[]>? scopeResolver,
+      bool treatTokenScopesAsGrants)
       where TMask : struct, IPermissionMask<TMask>
    {
       var httpContext = invocationContext.HttpContext;
@@ -158,88 +164,131 @@ public static class BeskarAspNetCoreExtensions
       }
 
       var engine = httpContext.RequestServices.GetRequiredService<PermissionPolicyEngine<TMask>>();
-      var roleStore = httpContext.RequestServices.GetRequiredService<IRolePermissionStore<TMask>>();
-      var membershipStore = httpContext.RequestServices.GetService<IPermissionMembershipStore>();
-      var overrideStore = httpContext.RequestServices.GetService<ISubjectPermissionOverrideStore<TMask>>();
-      var elevationStore = httpContext.RequestServices.GetService<IMfaElevationStore>();
-      var catalog = engine.Catalog;
+      var targetTenantId = targetTenantResolver?.Invoke(httpContext);
 
-      var roles = auth.Roles ?? [];
-      var scopes = auth.Scopes ?? [];
-      var scopeHierarchy = scopeResolver?.Invoke(httpContext);
-
-      if (scopeHierarchy is null || scopeHierarchy.Length == 0)
+      if (!string.IsNullOrEmpty(targetTenantId)
+         && !string.Equals(auth.TenantId, targetTenantId, StringComparison.Ordinal))
       {
-         scopeHierarchy = [PermissionScope.Global];
+         var mismatchReq = new PermissionEvaluationRequest<TMask>
+         {
+            IsAuthenticated = true,
+            SubjectId = auth.SubjectId,
+            TenantId = auth.TenantId,
+            TargetTenantId = targetTenantId,
+            RequiredMask = requiredMask,
+            Mode = mode,
+            Resource = resource ?? httpContext.Request.Path.Value,
+            Action = httpContext.Request.Method
+         };
+
+         var mismatchDecision = engine.Evaluate(in mismatchReq);
+         return CreateForbiddenResult(httpContext, mismatchDecision.DenyReason);
       }
 
-      var memberships = membershipStore is not null && !string.IsNullOrWhiteSpace(auth.SubjectId)
-         ? await membershipStore.ResolveMembershipsAsync(auth.SubjectId, auth.TenantId, scopeHierarchy, httpContext.RequestAborted).ConfigureAwait(false)
-         : ResolvedSubjectMemberships.Empty;
+      var hasEmbeddedMask = false;
+      var embeddedMask = TMask.Empty;
 
-      roleStore.ResolveRolesWithDenies(roles, out var tokenRoleMask, out var tokenRoleDenies, auth.TenantId);
-      roleStore.ResolveRolesWithDenies(memberships.RoleNames, out var memberRoleMask, out var memberRoleDenies, auth.TenantId);
+      if (!string.IsNullOrEmpty(auth.PermissionMaskRaw))
+      {
+         if (!TMask.TryParse(auth.PermissionMaskRaw.AsSpan(), CultureInfo.InvariantCulture, out embeddedMask))
+         {
+            return CreateForbiddenResult(httpContext, PermissionDenyReason.MissingPermissions);
+         }
 
-      var overrides = overrideStore is not null && (!string.IsNullOrWhiteSpace(auth.SubjectId) || memberships.GroupIds.Length > 0)
-         ? await overrideStore.ResolveOverridesAsync(
-            auth.SubjectId ?? string.Empty,
-            memberships.GroupIds,
-            auth.TenantId,
-            scopeHierarchy,
-            httpContext.RequestAborted).ConfigureAwait(false)
-         : PermissionOverrideResolution<TMask>.Empty;
+         hasEmbeddedMask = true;
+      }
 
+      var catalog = engine.Catalog;
+      var scopes = auth.Scopes ?? [];
       var scopeMask = TMask.Empty;
       var hasScopes = scopes.Length > 0;
 
       for (var i = 0; i < scopes.Length; i++)
       {
-         if (catalog.TryParseScope(scopes[i].AsSpan(), out var parsed))
+         if (!string.IsNullOrEmpty(scopes[i]) && catalog.TryParseScope(scopes[i].AsSpan(), out var parsed))
          {
             scopeMask = scopeMask.Union(parsed);
          }
       }
 
-      var granted = tokenRoleMask.Union(memberRoleMask).Union(overrides.AdditionalGrants);
-      var combinedDenies = tokenRoleDenies.Union(memberRoleDenies).Union(overrides.ExplicitDenies);
-      var hasScopeAttenuation = hasScopes;
-      var effectiveScopeMask = scopeMask;
+      TMask granted;
+      TMask combinedDenies;
+      DateTimeOffset? effectiveMfaVerifiedAt;
 
-      if (!string.IsNullOrEmpty(auth.PermissionMaskRaw))
+      if (auth.Format == TokenFormat.ApiKey)
       {
-         if (TMask.TryParse(auth.PermissionMaskRaw.AsSpan(), CultureInfo.InvariantCulture, out var embeddedMask))
+         granted = hasEmbeddedMask
+            ? embeddedMask
+            : hasScopes
+               ? scopeMask
+               : TMask.Empty;
+         combinedDenies = TMask.Empty;
+         effectiveMfaVerifiedAt = null;
+      }
+      else
+      {
+         var roleStore = httpContext.RequestServices.GetRequiredService<IRolePermissionStore<TMask>>();
+         var membershipStore = httpContext.RequestServices.GetService<IPermissionMembershipStore>();
+         var overrideStore = httpContext.RequestServices.GetService<ISubjectPermissionOverrideStore<TMask>>();
+         var elevationStore = httpContext.RequestServices.GetService<IMfaElevationStore>();
+
+         var roles = auth.Roles ?? [];
+         var scopeHierarchy = scopeResolver?.Invoke(httpContext);
+
+         if (scopeHierarchy is null || scopeHierarchy.Length == 0)
+         {
+            scopeHierarchy = [PermissionScope.Global];
+         }
+
+         var memberships = membershipStore is not null && !string.IsNullOrWhiteSpace(auth.SubjectId)
+            ? await membershipStore.ResolveMembershipsAsync(auth.SubjectId, auth.TenantId, scopeHierarchy, httpContext.RequestAborted).ConfigureAwait(false)
+            : ResolvedSubjectMemberships.Empty;
+
+         roleStore.ResolveRolesWithDenies(roles, out var tokenRoleMask, out var tokenRoleDenies, auth.TenantId);
+         roleStore.ResolveRolesWithDenies(memberships.RoleNames, out var memberRoleMask, out var memberRoleDenies, auth.TenantId);
+
+         var overrides = overrideStore is not null && (!string.IsNullOrWhiteSpace(auth.SubjectId) || memberships.GroupIds.Length > 0)
+            ? await overrideStore.ResolveOverridesAsync(
+               auth.SubjectId ?? string.Empty,
+               memberships.GroupIds,
+               auth.TenantId,
+               scopeHierarchy,
+               httpContext.RequestAborted).ConfigureAwait(false)
+            : PermissionOverrideResolution<TMask>.Empty;
+
+         granted = tokenRoleMask.Union(memberRoleMask).Union(overrides.AdditionalGrants);
+         combinedDenies = tokenRoleDenies.Union(memberRoleDenies).Union(overrides.ExplicitDenies);
+
+         if (hasEmbeddedMask)
          {
             granted = granted.Union(embeddedMask);
          }
-         else
+         else if (treatTokenScopesAsGrants
+            && hasScopes
+            && roles.Length == 0
+            && memberships.RoleNames.Length == 0
+            && granted.IsEmpty)
          {
-            granted = TMask.Empty;
-            hasScopeAttenuation = true;
-            effectiveScopeMask = TMask.Empty;
+            granted = scopeMask;
          }
-      }
-      else if (granted.IsEmpty && hasScopes)
-      {
-         granted = scopeMask;
-      }
 
-      var targetTenantId = targetTenantResolver?.Invoke(httpContext);
-      var effectiveMfaVerifiedAt = auth.MfaVerifiedAtUtc;
+         effectiveMfaVerifiedAt = auth.MfaVerifiedAtUtc;
 
-      if ((requireMfa || maxMfaAge.HasValue)
-         && elevationStore is not null
-         && !string.IsNullOrWhiteSpace(auth.SubjectId))
-      {
-         var grant = await elevationStore.GetActiveElevationAsync(
-            auth.SubjectId,
-            auth.TenantId,
-            auth.TokenId,
-            scopeHierarchy,
-            httpContext.RequestAborted).ConfigureAwait(false);
-
-         if (grant is not null && (!effectiveMfaVerifiedAt.HasValue || grant.VerifiedAtUtc > effectiveMfaVerifiedAt.Value))
+         if ((requireMfa || maxMfaAge.HasValue)
+            && elevationStore is not null
+            && !string.IsNullOrWhiteSpace(auth.SubjectId))
          {
-            effectiveMfaVerifiedAt = grant.VerifiedAtUtc;
+            var grant = await elevationStore.GetActiveElevationAsync(
+               auth.SubjectId,
+               auth.TenantId,
+               auth.TokenId,
+               scopeHierarchy,
+               httpContext.RequestAborted).ConfigureAwait(false);
+
+            if (grant is not null && (!effectiveMfaVerifiedAt.HasValue || grant.VerifiedAtUtc > effectiveMfaVerifiedAt.Value))
+            {
+               effectiveMfaVerifiedAt = grant.VerifiedAtUtc;
+            }
          }
       }
 
@@ -248,8 +297,8 @@ public static class BeskarAspNetCoreExtensions
          auth.TenantId,
          granted,
          explicitDenyMask: combinedDenies,
-         hasScopeAttenuation: hasScopeAttenuation,
-         scopeAttenuationMask: effectiveScopeMask,
+         hasScopeAttenuation: hasScopes,
+         scopeAttenuationMask: scopeMask,
          mfaVerifiedAtUtc: effectiveMfaVerifiedAt);
 
       var evalReq = permCtx.CreateRequest(
@@ -265,15 +314,20 @@ public static class BeskarAspNetCoreExtensions
 
       if (!decision.IsAllowed)
       {
-         httpContext.Response.Headers.CacheControl = "no-store";
-         httpContext.Response.Headers.XContentTypeOptions = "nosniff";
-         var reasonName = decision.DenyReason.ToFastString();
-         return Results.Text(
-            $"{{\"error\":\"forbidden\",\"reason\":\"{reasonName}\"}}",
-            "application/json; charset=utf-8",
-            statusCode: StatusCodes.Status403Forbidden);
+         return CreateForbiddenResult(httpContext, decision.DenyReason);
       }
 
       return await next(invocationContext).ConfigureAwait(false);
+   }
+
+   private static IResult CreateForbiddenResult(HttpContext httpContext, PermissionDenyReason denyReason)
+   {
+      httpContext.Response.Headers.CacheControl = "no-store";
+      httpContext.Response.Headers.XContentTypeOptions = "nosniff";
+      var reasonName = denyReason.ToFastString();
+      return Results.Text(
+         $"{{\"error\":\"forbidden\",\"reason\":\"{reasonName}\"}}",
+         "application/json; charset=utf-8",
+         statusCode: StatusCodes.Status403Forbidden);
    }
 }

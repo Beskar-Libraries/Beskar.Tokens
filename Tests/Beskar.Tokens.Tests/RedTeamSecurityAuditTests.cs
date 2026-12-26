@@ -92,10 +92,10 @@ public sealed class RedTeamSecurityAuditTests
          await Assert.That(ok).IsTrue();
          await Assert.That(principal!.Scopes.Span.ToArray().Any(static s => s.StartsWith("prm:", StringComparison.OrdinalIgnoreCase))).IsFalse();
 
-         var adminCheck = engine.Evaluate(principal, roleStore, TestApiPermissionMask.AdminRoot);
+         var adminCheck = engine.Evaluate(principal, roleStore, TestApiPermissionMask.AdminRoot, treatTokenScopesAsGrants: true);
          await Assert.That(adminCheck.IsAllowed).IsFalse();
 
-         var readCheck = engine.Evaluate(principal, roleStore, TestApiPermissionMask.OrdersRead);
+         var readCheck = engine.Evaluate(principal, roleStore, TestApiPermissionMask.OrdersRead, treatTokenScopesAsGrants: true);
          await Assert.That(readCheck.IsAllowed).IsTrue();
       }
 

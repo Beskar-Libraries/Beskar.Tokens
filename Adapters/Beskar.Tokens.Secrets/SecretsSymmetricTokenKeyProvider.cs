@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using Beskar.Memory.Results;
 using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Contracts.Interfaces;
@@ -17,28 +18,35 @@ namespace Beskar.Tokens.Secrets;
 public sealed class SecretsSymmetricTokenKeyProvider : ISymmetricTokenKeyProvider
 {
    private const int KeyRingExportLength = 32;
+   internal const int MaxKeyNameLength = 116;
 
    private readonly IKeyRing _keyRing;
    private readonly string _keyName;
    private readonly KeyPurpose _purpose;
+   private readonly TimeProvider _timeProvider;
 
    /// <summary>Initializes a new <see cref="SecretsSymmetricTokenKeyProvider"/>.</summary>
    public SecretsSymmetricTokenKeyProvider(
       IKeyRing keyRing,
       string keyName,
-      KeyPurpose purpose = KeyPurpose.SymmetricSigning)
+      KeyPurpose purpose = KeyPurpose.SymmetricSigning,
+      TimeProvider? timeProvider = null)
    {
       ArgumentNullException.ThrowIfNull(keyRing);
       ArgumentException.ThrowIfNullOrWhiteSpace(keyName);
 
-      if (keyName.Length > 128 || keyName.IndexOf(':') >= 0 || keyName.IndexOf('.') >= 0 || ContainsWhitespaceOrControlChars(keyName.AsSpan()))
+      if (keyName.Length > MaxKeyNameLength
+         || keyName.IndexOf(':') >= 0
+         || keyName.IndexOf('.') >= 0
+         || ContainsWhitespaceOrControlChars(keyName.AsSpan()))
       {
-         throw new ArgumentException("KeyName must be at most 128 characters and cannot contain ':', '.', whitespace, or control characters.", nameof(keyName));
+         throw new ArgumentException($"KeyName must be at most {MaxKeyNameLength} characters and cannot contain ':', '.', whitespace, or control characters.", nameof(keyName));
       }
 
       _keyRing = keyRing;
       _keyName = keyName;
       _purpose = purpose;
+      _timeProvider = timeProvider ?? TimeProvider.System;
    }
 
    /// <summary>Gets the logical key family name inside <see cref="IKeyRing"/>.</summary>
@@ -58,16 +66,35 @@ public sealed class SecretsSymmetricTokenKeyProvider : ISymmetricTokenKeyProvide
          return new(TokenError.InvalidArgument("Destination buffer must be at least 32 bytes."));
       }
 
-      var result = _keyRing.ExportPrimaryKey(_keyName, _purpose, destination[..KeyRingExportLength]);
+      var slice = destination[..KeyRingExportLength];
 
-      if (result.Failed)
+      try
       {
-         return new(MapSecretError(result.Error));
-      }
+         var result = _keyRing.ExportPrimaryKey(_keyName, _purpose, slice);
 
-      keyId = FormatKeyId(_keyName, result.Success.Version);
-      bytesWritten = KeyRingExportLength;
-      return new();
+         if (result.Failed)
+         {
+            CryptographicOperations.ZeroMemory(slice);
+            return new(MapSecretError(result.Error));
+         }
+
+         var formattedKeyId = FormatKeyId(_keyName, result.Success.Version);
+
+         if (result.Success.ExpiresAt.HasValue && _timeProvider.GetUtcNow() >= result.Success.ExpiresAt.Value)
+         {
+            CryptographicOperations.ZeroMemory(slice);
+            return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Key '{formattedKeyId}' has expired."));
+         }
+
+         keyId = formattedKeyId;
+         bytesWritten = KeyRingExportLength;
+         return new();
+      }
+      catch (ObjectDisposedException)
+      {
+         CryptographicOperations.ZeroMemory(slice);
+         return new(TokenError.Create(TokenErrorCode.Disposed, "Underlying secret key ring has been disposed."));
+      }
    }
 
    /// <inheritdoc />
@@ -90,15 +117,32 @@ public sealed class SecretsSymmetricTokenKeyProvider : ISymmetricTokenKeyProvide
          return new(TokenError.KeyNotFound(new string(keyId)));
       }
 
-      var result = _keyRing.ExportKeyVersion(parsedName, version, _purpose, destination[..KeyRingExportLength]);
+      var slice = destination[..KeyRingExportLength];
 
-      if (result.Failed)
+      try
       {
-         return new(MapSecretError(result.Error));
-      }
+         var result = _keyRing.ExportKeyVersion(parsedName, version, _purpose, slice);
 
-      bytesWritten = KeyRingExportLength;
-      return new();
+         if (result.Failed)
+         {
+            CryptographicOperations.ZeroMemory(slice);
+            return new(MapSecretError(result.Error));
+         }
+
+         if (result.Success.ExpiresAt.HasValue && _timeProvider.GetUtcNow() >= result.Success.ExpiresAt.Value)
+         {
+            CryptographicOperations.ZeroMemory(slice);
+            return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Key '{new string(keyId)}' has expired."));
+         }
+
+         bytesWritten = KeyRingExportLength;
+         return new();
+      }
+      catch (ObjectDisposedException)
+      {
+         CryptographicOperations.ZeroMemory(slice);
+         return new(TokenError.Create(TokenErrorCode.Disposed, "Underlying secret key ring has been disposed."));
+      }
    }
 
    /// <summary>Formats a canonical versioned key identifier (<c>&lt;keyName&gt;:v&lt;version&gt;</c>).</summary>
@@ -120,8 +164,11 @@ public sealed class SecretsSymmetricTokenKeyProvider : ISymmetricTokenKeyProvide
 
       var verSpan = keyId[(sep + 2)..];
 
-      if (!uint.TryParse(verSpan, NumberStyles.None, CultureInfo.InvariantCulture, out version) || version == 0)
+      if (verSpan[0] == '0'
+         || !uint.TryParse(verSpan, NumberStyles.None, CultureInfo.InvariantCulture, out version)
+         || version == 0)
       {
+         version = 0;
          return false;
       }
 

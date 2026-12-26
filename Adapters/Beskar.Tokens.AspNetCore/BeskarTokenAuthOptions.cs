@@ -17,16 +17,22 @@ public sealed class BeskarTokenAuthOptions
    public string? SessionCookieName { get; init; }
 
    /// <summary>
-   /// Gets or sets whether unsafe HTTP methods authenticated via <see cref="SessionCookieName"/> enforce
-   /// same-origin <c>Sec-Fetch-Site</c> and <c>Origin</c> CSRF validation (defaults to <see langword="true"/>).
+   /// Gets or sets whether unsafe HTTP methods and protocol upgrade requests authenticated via <see cref="SessionCookieName"/>
+   /// enforce same-origin <c>Sec-Fetch-Site</c>, <c>Origin</c>, and <c>Referer</c> CSRF validation (defaults to <see langword="true"/>).
    /// </summary>
    public bool EnforceCookieCsrfProtection { get; init; } = true;
 
    /// <summary>
-   /// Gets or sets whether unsafe cookie-authenticated requests without <c>Sec-Fetch-Site</c> or <c>Origin</c>
-   /// headers are rejected (defaults to <see langword="false"/> for non-browser HTTP clients).
+   /// Gets or sets whether unsafe or upgrade cookie-authenticated requests without <c>Sec-Fetch-Site</c>, <c>Origin</c>, or <c>Referer</c>
+   /// headers are rejected (defaults to <see langword="true"/> for fail-closed browser CSRF protection).
    /// </summary>
-   public bool RequireOriginHeadersForCookieWrites { get; init; }
+   public bool RequireOriginHeadersForCookieWrites { get; init; } = true;
+
+   /// <summary>
+   /// Gets or sets whether tokens carrying an MFA <c>amr</c> claim without an explicit <c>auth_time</c> may fall back
+   /// to <c>iat</c> for <see cref="BeskarAuthContext.MfaVerifiedAtUtc"/> (defaults to <see langword="false"/>).
+   /// </summary>
+   public bool AllowIssuedAtFallbackForMfaTime { get; init; }
 
    /// <summary>Gets or sets JWT validation policy.</summary>
    public JwtValidationOptions JwtValidation { get; init; } = new();

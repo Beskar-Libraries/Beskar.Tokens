@@ -64,6 +64,7 @@ public sealed class BeskarTokenCookieAuthTests
          });
 
       var ctx = new DefaultHttpContext();
+      ctx.Request.Method = HttpMethods.Get;
       ctx.Response.Body = new MemoryStream();
       ctx.Request.Headers.Cookie = "beskar_sess=abc%01def";
 

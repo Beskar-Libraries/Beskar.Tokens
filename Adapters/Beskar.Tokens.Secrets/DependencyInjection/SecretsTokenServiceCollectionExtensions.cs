@@ -23,7 +23,11 @@ public static class SecretsTokenServiceCollectionExtensions
          ArgumentException.ThrowIfNullOrWhiteSpace(keyName);
 
          services.Replace(ServiceDescriptor.Singleton<ISymmetricTokenKeyProvider>(sp =>
-            new SecretsSymmetricTokenKeyProvider(sp.GetRequiredService<IKeyRing>(), keyName, purpose)));
+            new SecretsSymmetricTokenKeyProvider(
+               sp.GetRequiredService<IKeyRing>(),
+               keyName,
+               purpose,
+               sp.GetService<TimeProvider>())));
 
          return services;
       }

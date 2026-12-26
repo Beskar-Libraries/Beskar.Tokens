@@ -24,7 +24,8 @@ public static class PipelinePermissionBridge
       TMask directGrants = default,
       TMask explicitDenies = default,
       DateTimeOffset? mfaVerifiedAtUtc = null,
-      bool attenuateByTokenScopes = true)
+      bool attenuateByTokenScopes = true,
+      bool treatTokenScopesAsGrants = false)
       where TMask : struct, IPermissionMask<TMask>
    {
       ArgumentNullException.ThrowIfNull(principal);
@@ -36,8 +37,7 @@ public static class PipelinePermissionBridge
          return PrincipalPermissionContext<TMask>.Anonymous;
       }
 
-      roleStore.ResolveRolesWithDenies(principal.Roles.Span, out var roleMask, out var roleDenies, principal.TenantId);
-      var combinedDenies = explicitDenies.Union(roleDenies);
+      var isApiKey = PipelinePrincipalOrigin.IsApiKey(principal);
       var scopeMask = TMask.Empty;
       var hasEmbeddedMask = false;
       var hasMalformedEmbeddedMask = false;
@@ -87,25 +87,43 @@ public static class PipelinePermissionBridge
 
       if (hasMalformedEmbeddedMask)
       {
-         return new PrincipalPermissionContext<TMask>(
-            principal.UserId,
-            principal.TenantId,
-            TMask.Empty,
-            combinedDenies,
-            hasScopeAttenuation: true,
-            scopeAttenuationMask: TMask.Empty,
-            mfaVerifiedAtUtc: mfaVerifiedAtUtc);
+         return PrincipalPermissionContext<TMask>.Anonymous;
       }
 
-      var granted = roleMask.Union(directGrants);
+      TMask granted;
+      TMask combinedDenies;
+      DateTimeOffset? effectiveMfa;
 
-      if (hasEmbeddedMask)
+      if (isApiKey)
       {
-         granted = granted.Union(embeddedMask);
+         granted = hasEmbeddedMask
+            ? embeddedMask.Union(directGrants)
+            : hasExplicitScopes
+               ? scopeMask.Union(directGrants)
+               : directGrants;
+         combinedDenies = explicitDenies;
+         effectiveMfa = null;
       }
-      else if (roleMask.IsEmpty && directGrants.IsEmpty && hasExplicitScopes)
+      else
       {
-         granted = scopeMask;
+         roleStore.ResolveRolesWithDenies(principal.Roles.Span, out var roleMask, out var roleDenies, principal.TenantId);
+         combinedDenies = explicitDenies.Union(roleDenies);
+         granted = roleMask.Union(directGrants);
+
+         if (hasEmbeddedMask)
+         {
+            granted = granted.Union(embeddedMask);
+         }
+         else if (treatTokenScopesAsGrants
+            && attenuateByTokenScopes
+            && hasExplicitScopes
+            && principal.Roles.IsEmpty
+            && granted.IsEmpty)
+         {
+            granted = scopeMask;
+         }
+
+         effectiveMfa = mfaVerifiedAtUtc;
       }
 
       var applyAttenuation = attenuateByTokenScopes && hasExplicitScopes;
@@ -117,7 +135,7 @@ public static class PipelinePermissionBridge
          combinedDenies,
          hasScopeAttenuation: applyAttenuation,
          scopeAttenuationMask: scopeMask,
-         mfaVerifiedAtUtc: mfaVerifiedAtUtc);
+         mfaVerifiedAtUtc: effectiveMfa);
    }
 
    extension<TMask>(PermissionPolicyEngine<TMask> engine)
@@ -133,14 +151,32 @@ public static class PipelinePermissionBridge
          TMask explicitDenies = default,
          bool requireMfa = false,
          TimeSpan? maxMfaAge = null,
-         DateTimeOffset? mfaVerifiedAtUtc = null)
+         DateTimeOffset? mfaVerifiedAtUtc = null,
+         bool treatTokenScopesAsGrants = false)
       {
+         ArgumentNullException.ThrowIfNull(engine);
+         ArgumentNullException.ThrowIfNull(principal);
+         ArgumentNullException.ThrowIfNull(roleStore);
+
+         if (principal.IsAuthenticated && HasMalformedEmbeddedMask<TMask>(principal.Scopes.Span))
+         {
+            return new PermissionEvaluationResult<TMask>(
+               IsAllowed: false,
+               DenyReason: PermissionDenyReason.MissingPermissions,
+               EffectiveMask: TMask.Empty,
+               MissingMask: requiredMask,
+               DeniedByExplicitDenyMask: TMask.Empty,
+               AttenuatedByScopeMask: TMask.Empty,
+               EvaluatedAtUtc: DateTimeOffset.UtcNow);
+         }
+
          var ctx = ToPermissionContext(
             principal,
             engine.Catalog,
             roleStore,
             explicitDenies: explicitDenies,
-            mfaVerifiedAtUtc: mfaVerifiedAtUtc);
+            mfaVerifiedAtUtc: mfaVerifiedAtUtc,
+            treatTokenScopesAsGrants: treatTokenScopesAsGrants);
 
          var request = ctx.CreateRequest(requiredMask, mode, targetTenantId, requireMfa, maxMfaAge);
          return engine.Evaluate(in request);
@@ -167,11 +203,13 @@ public static class PipelinePermissionBridge
          bool attenuateByTokenScopes = true,
          string? resource = null,
          string? action = null,
-         CancellationToken ct = default)
+         CancellationToken ct = default,
+         bool treatTokenScopesAsGrants = false)
       {
          ArgumentNullException.ThrowIfNull(evaluator);
          ArgumentNullException.ThrowIfNull(principal);
 
+         var isApiKey = PipelinePrincipalOrigin.IsApiKey(principal);
          var scopesSpan = principal.Scopes.Span;
          List<string>? cleanScopes = null;
          TMask? embeddedMask = null;
@@ -214,26 +252,17 @@ public static class PipelinePermissionBridge
 
          if (malformedEmbedded)
          {
-            return evaluator.EvaluateAsync(new ScopedPermissionEvaluationRequest<TMask>
-            {
-               IsAuthenticated = principal.IsAuthenticated,
-               SubjectId = principal.UserId,
-               SessionId = principal.TokenId,
-               TenantId = principal.TenantId,
-               TargetTenantId = targetTenantId,
-               ScopeHierarchy = scopeHierarchy is { Length: > 0 } ? scopeHierarchy : [PermissionScope.Global],
-               RequiredMask = requiredMask,
-               Mode = mode,
-               TokenScopes = ["__invalid_embedded_mask__"],
-               AttenuateByTokenScopes = true,
-               DirectDenies = explicitDenies,
-               RequireMfa = requireMfa,
-               MaxMfaAge = maxMfaAge,
-               MfaVerifiedAtUtc = mfaVerifiedAtUtc,
-               Resource = resource,
-               Action = action
-            }, ct);
+            return ValueTask.FromResult(new PermissionEvaluationResult<TMask>(
+               IsAllowed: false,
+               DenyReason: PermissionDenyReason.MissingPermissions,
+               EffectiveMask: TMask.Empty,
+               MissingMask: requiredMask,
+               DeniedByExplicitDenyMask: TMask.Empty,
+               AttenuatedByScopeMask: TMask.Empty,
+               EvaluatedAtUtc: DateTimeOffset.UtcNow));
          }
+
+         var effectiveScopes = cleanScopes is null ? [] : cleanScopes.ToArray();
 
          return evaluator.EvaluateAsync(new ScopedPermissionEvaluationRequest<TMask>
          {
@@ -245,17 +274,52 @@ public static class PipelinePermissionBridge
             ScopeHierarchy = scopeHierarchy is { Length: > 0 } ? scopeHierarchy : [PermissionScope.Global],
             RequiredMask = requiredMask,
             Mode = mode,
-            TokenRoles = principal.Roles.IsEmpty ? [] : [.. principal.Roles.Span],
-            TokenScopes = cleanScopes is null ? [] : [.. cleanScopes],
+            TokenRoles = isApiKey || principal.Roles.IsEmpty ? [] : [.. principal.Roles.Span],
+            TokenScopes = effectiveScopes,
             EmbeddedPermissionMask = embeddedMask,
             DirectDenies = explicitDenies,
             AttenuateByTokenScopes = attenuateByTokenScopes,
+            TreatTokenScopesAsGrants = isApiKey ? !embeddedMask.HasValue : treatTokenScopesAsGrants,
+            ResolveSubjectDirectoryPermissions = !isApiKey,
             RequireMfa = requireMfa,
             MaxMfaAge = maxMfaAge,
-            MfaVerifiedAtUtc = mfaVerifiedAtUtc,
+            MfaVerifiedAtUtc = isApiKey ? null : mfaVerifiedAtUtc,
             Resource = resource,
             Action = action
          }, ct);
       }
+   }
+
+   private static bool HasMalformedEmbeddedMask<TMask>(ReadOnlySpan<string> scopes)
+      where TMask : struct, IPermissionMask<TMask>
+   {
+      var seenMask = false;
+
+      for (var i = 0; i < scopes.Length; i++)
+      {
+         var scope = scopes[i];
+
+         if (string.IsNullOrEmpty(scope)
+            || !scope.StartsWith(CompositePipelineTokenAuthenticator.PermissionMaskScopePrefix, StringComparison.OrdinalIgnoreCase))
+         {
+            continue;
+         }
+
+         if (seenMask)
+         {
+            return true;
+         }
+
+         var rawMask = scope.AsSpan(CompositePipelineTokenAuthenticator.PermissionMaskScopePrefix.Length);
+
+         if (!TMask.TryParse(rawMask, CultureInfo.InvariantCulture, out _))
+         {
+            return true;
+         }
+
+         seenMask = true;
+      }
+
+      return false;
    }
 }

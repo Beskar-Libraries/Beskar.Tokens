@@ -105,7 +105,9 @@ public sealed class ScopedPermissionEvaluator<TMask> : IScopedPermissionEvaluato
          ? request.ScopeHierarchy
          : [PermissionScope.Global];
 
-      var memberships = _membershipStore is not null && !string.IsNullOrWhiteSpace(request.SubjectId)
+      var memberships = request.ResolveSubjectDirectoryPermissions
+         && _membershipStore is not null
+         && !string.IsNullOrWhiteSpace(request.SubjectId)
          ? await _membershipStore.ResolveMembershipsAsync(request.SubjectId, request.TenantId, scopeHierarchy, ct).ConfigureAwait(false)
          : ResolvedSubjectMemberships.Empty;
 
@@ -113,7 +115,9 @@ public sealed class ScopedPermissionEvaluator<TMask> : IScopedPermissionEvaluato
       _roleStore.ResolveRolesWithDenies(tokenRoles, out var tokenRoleGrants, out var tokenRoleDenies, request.TenantId);
       _roleStore.ResolveRolesWithDenies(memberships.RoleNames, out var memberRoleGrants, out var memberRoleDenies, request.TenantId);
 
-      var overrides = _overrideStore is not null && (!string.IsNullOrWhiteSpace(request.SubjectId) || memberships.GroupIds.Length > 0)
+      var overrides = request.ResolveSubjectDirectoryPermissions
+         && _overrideStore is not null
+         && (!string.IsNullOrWhiteSpace(request.SubjectId) || memberships.GroupIds.Length > 0)
          ? await _overrideStore.ResolveOverridesAsync(
             request.SubjectId ?? string.Empty,
             memberships.GroupIds,
@@ -162,7 +166,8 @@ public sealed class ScopedPermissionEvaluator<TMask> : IScopedPermissionEvaluato
 
       var effectiveMfaVerifiedAt = request.MfaVerifiedAtUtc;
 
-      if ((request.RequireMfa || request.MaxMfaAge.HasValue)
+      if (request.ResolveSubjectDirectoryPermissions
+         && (request.RequireMfa || request.MaxMfaAge.HasValue)
          && _elevationStore is not null
          && !string.IsNullOrWhiteSpace(request.SubjectId))
       {

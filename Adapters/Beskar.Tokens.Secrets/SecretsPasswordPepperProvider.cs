@@ -1,6 +1,8 @@
+using System.Security.Cryptography;
 using Beskar.Memory.Results;
 using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Contracts.Interfaces;
+using Beskar.Tokens.Contracts.Enums;
 using Beskar.Tokens.Contracts.Interfaces;
 using Beskar.Tokens.Contracts.Models;
 
@@ -55,16 +57,27 @@ public sealed class SecretsPasswordPepperProvider : IPasswordPepperProvider
          return new(TokenError.InvalidArgument("Destination buffer must be at least 32 bytes."));
       }
 
-      var result = _keyRing.ExportPrimaryKey(_keyName, _purpose, destination[..KeyRingExportLength]);
+      var slice = destination[..KeyRingExportLength];
 
-      if (result.Failed)
+      try
       {
-         return new(SecretsSymmetricTokenKeyProvider.MapSecretError(result.Error));
-      }
+         var result = _keyRing.ExportPrimaryKey(_keyName, _purpose, slice);
 
-      keyId = SecretsSymmetricTokenKeyProvider.FormatKeyId(_keyName, result.Success.Version);
-      bytesWritten = KeyRingExportLength;
-      return new();
+         if (result.Failed)
+         {
+            CryptographicOperations.ZeroMemory(slice);
+            return new(SecretsSymmetricTokenKeyProvider.MapSecretError(result.Error));
+         }
+
+         keyId = SecretsSymmetricTokenKeyProvider.FormatKeyId(_keyName, result.Success.Version);
+         bytesWritten = KeyRingExportLength;
+         return new();
+      }
+      catch (ObjectDisposedException)
+      {
+         CryptographicOperations.ZeroMemory(slice);
+         return new(TokenError.Create(TokenErrorCode.Disposed, "Underlying secret key ring has been disposed."));
+      }
    }
 
    /// <inheritdoc />
@@ -83,15 +96,26 @@ public sealed class SecretsPasswordPepperProvider : IPasswordPepperProvider
          return new(TokenError.KeyNotFound(new string(keyId)));
       }
 
-      var result = _keyRing.ExportKeyVersion(parsedName, version, _purpose, destination[..KeyRingExportLength]);
+      var slice = destination[..KeyRingExportLength];
 
-      if (result.Failed)
+      try
       {
-         return new(SecretsSymmetricTokenKeyProvider.MapSecretError(result.Error));
-      }
+         var result = _keyRing.ExportKeyVersion(parsedName, version, _purpose, slice);
 
-      bytesWritten = KeyRingExportLength;
-      return new();
+         if (result.Failed)
+         {
+            CryptographicOperations.ZeroMemory(slice);
+            return new(SecretsSymmetricTokenKeyProvider.MapSecretError(result.Error));
+         }
+
+         bytesWritten = KeyRingExportLength;
+         return new();
+      }
+      catch (ObjectDisposedException)
+      {
+         CryptographicOperations.ZeroMemory(slice);
+         return new(TokenError.Create(TokenErrorCode.Disposed, "Underlying secret key ring has been disposed."));
+      }
    }
 
    private static bool IsValidPhcKeyName(ReadOnlySpan<char> value)

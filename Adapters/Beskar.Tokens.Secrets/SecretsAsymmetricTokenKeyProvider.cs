@@ -4,6 +4,7 @@ using Beskar.Memory.Owners;
 using Beskar.Memory.Results;
 using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Contracts.Models;
+using Beskar.Secrets.Contracts.Primitives;
 using Beskar.Secrets.Keys;
 using Beskar.Tokens.Contracts.Enums;
 using Beskar.Tokens.Contracts.Interfaces;
@@ -33,9 +34,12 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
       ArgumentNullException.ThrowIfNull(signingKeyRing);
       ArgumentException.ThrowIfNullOrWhiteSpace(keyName);
 
-      if (keyName.Length > 128 || keyName.IndexOf(':') >= 0 || keyName.IndexOf('.') >= 0 || SecretsSymmetricTokenKeyProvider.ContainsWhitespaceOrControlChars(keyName.AsSpan()))
+      if (keyName.Length > SecretsSymmetricTokenKeyProvider.MaxKeyNameLength
+         || keyName.IndexOf(':') >= 0
+         || keyName.IndexOf('.') >= 0
+         || SecretsSymmetricTokenKeyProvider.ContainsWhitespaceOrControlChars(keyName.AsSpan()))
       {
-         throw new ArgumentException("KeyName must be at most 128 characters and cannot contain ':', '.', whitespace, or control characters.", nameof(keyName));
+         throw new ArgumentException($"KeyName must be at most {SecretsSymmetricTokenKeyProvider.MaxKeyNameLength} characters and cannot contain ':', '.', whitespace, or control characters.", nameof(keyName));
       }
 
       _signingKeyRing = signingKeyRing;
@@ -64,44 +68,73 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
          ? SigningAlgorithm.EcdsaP256Sha256
          : SigningAlgorithm.EcdsaP384Sha384;
 
-      var signRes = _signingKeyRing.SignData(_keyName, data);
-
-      if (signRes.Failed)
+      try
       {
-         return new(SecretsSymmetricTokenKeyProvider.MapSecretError(signRes.Error));
+         if (!string.IsNullOrEmpty(requestedKeyId))
+         {
+            var activeInfo = FindActivePublicKey();
+
+            if (activeInfo is null)
+            {
+               return new(TokenError.KeyNotFound(requestedKeyId));
+            }
+
+            var activeKeyId = SecretsSymmetricTokenKeyProvider.FormatKeyId(_keyName, activeInfo.Value.Version);
+
+            if (!string.Equals(requestedKeyId, activeKeyId, StringComparison.Ordinal))
+            {
+               return new(TokenError.Create(TokenErrorCode.KeyNotFound, $"Requested key '{requestedKeyId}' is not the active primary key ('{activeKeyId}')."));
+            }
+
+            if (activeInfo.Value.Algorithm != expectedAlg)
+            {
+               return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, $"Active key '{activeKeyId}' algorithm does not match '{algorithm.ToFastString()}'."));
+            }
+         }
+
+         var signRes = _signingKeyRing.SignData(_keyName, data);
+
+         if (signRes.Failed)
+         {
+            return new(SecretsSymmetricTokenKeyProvider.MapSecretError(signRes.Error));
+         }
+
+         var bskgSig = signRes.Success;
+
+         if (bskgSig.Length <= BskgHeaderLength)
+         {
+            return new(TokenError.InvalidSignature("Unexpected BSKG signature length."));
+         }
+
+         var actualAlg = (SigningAlgorithm)bskgSig[5];
+         var version = BinaryPrimitives.ReadUInt32BigEndian(bskgSig.AsSpan(6, 4));
+         var keyId = SecretsSymmetricTokenKeyProvider.FormatKeyId(_keyName, version);
+
+         if (!string.IsNullOrEmpty(requestedKeyId) && !string.Equals(requestedKeyId, keyId, StringComparison.Ordinal))
+         {
+            return new(TokenError.Create(TokenErrorCode.KeyNotFound, $"Requested key '{requestedKeyId}' is not the active primary key ('{keyId}')."));
+         }
+
+         if (actualAlg != expectedAlg)
+         {
+            return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, $"Active key '{keyId}' algorithm does not match '{algorithm.ToFastString()}'."));
+         }
+
+         var rawSig = bskgSig.AsSpan(BskgHeaderLength);
+
+         if (signatureDestination.Length < rawSig.Length)
+         {
+            return new(TokenError.InvalidArgument("Signature destination buffer is too small."));
+         }
+
+         rawSig.CopyTo(signatureDestination);
+         signatureLength = rawSig.Length;
+         return new(keyId);
       }
-
-      var bskgSig = signRes.Success;
-
-      if (bskgSig.Length <= BskgHeaderLength)
+      catch (ObjectDisposedException)
       {
-         return new(TokenError.InvalidSignature("Unexpected BSKG signature length."));
+         return new(TokenError.Create(TokenErrorCode.Disposed, "Underlying asymmetric signing key ring has been disposed."));
       }
-
-      var actualAlg = (SigningAlgorithm)bskgSig[5];
-      var version = BinaryPrimitives.ReadUInt32BigEndian(bskgSig.AsSpan(6, 4));
-      var keyId = SecretsSymmetricTokenKeyProvider.FormatKeyId(_keyName, version);
-
-      if (!string.IsNullOrEmpty(requestedKeyId) && !string.Equals(requestedKeyId, keyId, StringComparison.Ordinal))
-      {
-         return new(TokenError.Create(TokenErrorCode.KeyNotFound, $"Requested key '{requestedKeyId}' is not the active primary key ('{keyId}')."));
-      }
-
-      if (actualAlg != expectedAlg)
-      {
-         return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, $"Active key '{keyId}' algorithm does not match '{algorithm.ToFastString()}'."));
-      }
-
-      var rawSig = bskgSig.AsSpan(BskgHeaderLength);
-
-      if (signatureDestination.Length < rawSig.Length)
-      {
-         return new(TokenError.InvalidArgument("Signature destination buffer is too small."));
-      }
-
-      rawSig.CopyTo(signatureDestination);
-      signatureLength = rawSig.Length;
-      return new(keyId);
    }
 
    /// <inheritdoc />
@@ -127,35 +160,42 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
          return new(TokenError.InvalidSignature("JWT ECDSA signature length is invalid."));
       }
 
-      if (!keyId.IsEmpty)
+      try
       {
-         if (!SecretsSymmetricTokenKeyProvider.TryParseKeyId(keyId, out var parsedName, out var version)
-            || !parsedName.Equals(_keyName.AsSpan(), StringComparison.Ordinal))
+         if (!keyId.IsEmpty)
          {
-            return new(TokenError.KeyNotFound(new string(keyId)));
+            if (!SecretsSymmetricTokenKeyProvider.TryParseKeyId(keyId, out var parsedName, out var version)
+               || !parsedName.Equals(_keyName.AsSpan(), StringComparison.Ordinal))
+            {
+               return new(TokenError.KeyNotFound(new string(keyId)));
+            }
+
+            return VerifyVersionedSignature(signingAlg, version, data, signature);
          }
 
-         return VerifyVersionedSignature(signingAlg, version, data, signature);
+         var pubKeys = _signingKeyRing.ExportPublicKeys(_keyName);
+
+         for (var i = pubKeys.Count - 1; i >= 0; i--)
+         {
+            if (pubKeys[i].Algorithm != signingAlg || pubKeys[i].State == KeyVersionState.Revoked)
+            {
+               continue;
+            }
+
+            var res = VerifyVersionedSignature(signingAlg, pubKeys[i].Version, data, signature);
+
+            if (!res.Failed)
+            {
+               return res;
+            }
+         }
+
+         return new(TokenError.InvalidSignature());
       }
-
-      var pubKeys = _signingKeyRing.ExportPublicKeys(_keyName);
-
-      for (var i = pubKeys.Count - 1; i >= 0; i--)
+      catch (ObjectDisposedException)
       {
-         if (pubKeys[i].Algorithm != signingAlg || pubKeys[i].State == KeyVersionState.Revoked)
-         {
-            continue;
-         }
-
-         var res = VerifyVersionedSignature(signingAlg, pubKeys[i].Version, data, signature);
-
-         if (!res.Failed)
-         {
-            return res;
-         }
+         return new(TokenError.Create(TokenErrorCode.Disposed, "Underlying asymmetric signing key ring has been disposed."));
       }
-
-      return new(TokenError.InvalidSignature());
    }
 
    /// <inheritdoc />
@@ -174,66 +214,82 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
          return new(TokenError.InvalidArgument("PASETO v3.public requires a 96-byte signature destination."));
       }
 
-      for (var attempt = 0; attempt < 4; attempt++)
+      try
       {
-         var activeInfo = FindActivePublicKey();
-
-         if (activeInfo is null)
+         for (var attempt = 0; attempt < 4; attempt++)
          {
-            return new(TokenError.Create(TokenErrorCode.KeyNotFound, $"No active P-384 signing key found for '{_keyName}'."));
-         }
+            var activeInfo = FindActivePublicKey();
 
-         var info = activeInfo.Value;
-
-         if (info.Algorithm != SigningAlgorithm.EcdsaP384Sha384)
-         {
-            return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, "PASETO v3.public requires an EcdsaP384Sha384 key."));
-         }
-
-         var expectedKeyId = SecretsSymmetricTokenKeyProvider.FormatKeyId(_keyName, info.Version);
-
-         if (!string.IsNullOrEmpty(requestedKeyId) && !string.Equals(requestedKeyId, expectedKeyId, StringComparison.Ordinal))
-         {
-            return new(TokenError.KeyNotFound(requestedKeyId));
-         }
-
-         var compressedPk = ExportCompressedP384FromSpki(info.SubjectPublicKeyInfo);
-         var paeLen = ComputePae5Length(compressedPk, PasetoV3PublicHeader, message, footer, implicitAssertion);
-         using var paeOwner = SpanOwner<byte>.Allocate(paeLen);
-         EncodePae5(paeOwner.Span, compressedPk, PasetoV3PublicHeader, message, footer, implicitAssertion);
-
-         var signRes = _signingKeyRing.SignData(_keyName, paeOwner.Span);
-
-         if (signRes.Failed)
-         {
-            return new(SecretsSymmetricTokenKeyProvider.MapSecretError(signRes.Error));
-         }
-
-         var bskgSig = signRes.Success;
-
-         if (bskgSig.Length != BskgHeaderLength + 96)
-         {
-            return new(TokenError.InvalidSignature("Unexpected P-384 signature length."));
-         }
-
-         var signedVersion = BinaryPrimitives.ReadUInt32BigEndian(bskgSig.AsSpan(6, 4));
-
-         if (signedVersion != info.Version)
-         {
-            if (attempt < 3 && string.IsNullOrEmpty(requestedKeyId))
+            if (activeInfo is null)
             {
-               continue;
+               return new(TokenError.Create(TokenErrorCode.KeyNotFound, $"No active P-384 signing key found for '{_keyName}'."));
             }
 
-            return new(TokenError.Create(TokenErrorCode.KeyNotFound, "Signing key rotated concurrently during PASETO v3.public signing; retry."));
+            var info = activeInfo.Value;
+
+            if (info.Algorithm != SigningAlgorithm.EcdsaP384Sha384)
+            {
+               return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, "PASETO v3.public requires an EcdsaP384Sha384 key."));
+            }
+
+            var expectedKeyId = SecretsSymmetricTokenKeyProvider.FormatKeyId(_keyName, info.Version);
+
+            if (!string.IsNullOrEmpty(requestedKeyId) && !string.Equals(requestedKeyId, expectedKeyId, StringComparison.Ordinal))
+            {
+               return new(TokenError.KeyNotFound(requestedKeyId));
+            }
+
+            var compressedPk = ExportCompressedP384FromSpki(info.SubjectPublicKeyInfo);
+            var paeLen = ComputePae5Length(compressedPk, PasetoV3PublicHeader, message, footer, implicitAssertion);
+            using var paeOwner = SpanOwner<byte>.Allocate(paeLen);
+
+            Result<byte[], SecretError> signRes;
+
+            try
+            {
+               EncodePae5(paeOwner.Span, compressedPk, PasetoV3PublicHeader, message, footer, implicitAssertion);
+               signRes = _signingKeyRing.SignData(_keyName, paeOwner.Span);
+            }
+            finally
+            {
+               CryptographicOperations.ZeroMemory(paeOwner.Span);
+            }
+
+            if (signRes.Failed)
+            {
+               return new(SecretsSymmetricTokenKeyProvider.MapSecretError(signRes.Error));
+            }
+
+            var bskgSig = signRes.Success;
+
+            if (bskgSig.Length != BskgHeaderLength + 96)
+            {
+               return new(TokenError.InvalidSignature("Unexpected P-384 signature length."));
+            }
+
+            var signedVersion = BinaryPrimitives.ReadUInt32BigEndian(bskgSig.AsSpan(6, 4));
+
+            if (signedVersion != info.Version)
+            {
+               if (attempt < 3 && string.IsNullOrEmpty(requestedKeyId))
+               {
+                  continue;
+               }
+
+               return new(TokenError.Create(TokenErrorCode.KeyNotFound, "Signing key rotated concurrently during PASETO v3.public signing; retry."));
+            }
+
+            bskgSig.AsSpan(BskgHeaderLength, 96).CopyTo(signatureDestination);
+            signatureLength = 96;
+            return new(expectedKeyId);
          }
 
-         bskgSig.AsSpan(BskgHeaderLength, 96).CopyTo(signatureDestination);
-         signatureLength = 96;
-         return new(expectedKeyId);
+         return new(TokenError.Create(TokenErrorCode.KeyNotFound, "Signing key rotated concurrently during PASETO v3.public signing; retry."));
       }
-
-      return new(TokenError.Create(TokenErrorCode.KeyNotFound, "Signing key rotated concurrently during PASETO v3.public signing; retry."));
+      catch (ObjectDisposedException)
+      {
+         return new(TokenError.Create(TokenErrorCode.Disposed, "Underlying asymmetric signing key ring has been disposed."));
+      }
    }
 
    /// <inheritdoc />
@@ -249,50 +305,56 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
          return new(TokenError.InvalidSignature("PASETO v3.public signature must be 96 bytes."));
       }
 
-      var pubKeys = _signingKeyRing.ExportPublicKeys(_keyName);
-
-      if (!keyId.IsEmpty)
+      try
       {
-         if (!SecretsSymmetricTokenKeyProvider.TryParseKeyId(keyId, out var parsedName, out var version)
-            || !parsedName.Equals(_keyName.AsSpan(), StringComparison.Ordinal))
+         var pubKeys = _signingKeyRing.ExportPublicKeys(_keyName);
+
+         if (!keyId.IsEmpty)
          {
-            return new(TokenError.KeyNotFound(new string(keyId)));
+            if (!SecretsSymmetricTokenKeyProvider.TryParseKeyId(keyId, out var parsedName, out var version)
+               || !parsedName.Equals(_keyName.AsSpan(), StringComparison.Ordinal))
+            {
+               return new(TokenError.KeyNotFound(new string(keyId)));
+            }
+
+            for (var i = 0; i < pubKeys.Count; i++)
+            {
+               if (pubKeys[i].Version == version)
+               {
+                  if (pubKeys[i].State == KeyVersionState.Revoked)
+                  {
+                     return new(TokenError.KeyRevoked(new string(keyId)));
+                  }
+
+                  return VerifyPasetoV3WithPublicInfo(pubKeys[i], message, footer, implicitAssertion, signature);
+               }
+            }
+
+            var probe = VerifyVersionedSignature(SigningAlgorithm.EcdsaP384Sha384, version, ReadOnlySpan<byte>.Empty, signature);
+            return probe.Failed ? probe : new(TokenError.InvalidSignature());
          }
 
-         for (var i = 0; i < pubKeys.Count; i++)
+         for (var i = pubKeys.Count - 1; i >= 0; i--)
          {
-            if (pubKeys[i].Version == version)
+            if (pubKeys[i].Algorithm != SigningAlgorithm.EcdsaP384Sha384 || pubKeys[i].State == KeyVersionState.Revoked)
             {
-               if (pubKeys[i].State == KeyVersionState.Revoked)
-               {
-                  return new(TokenError.KeyRevoked(new string(keyId)));
-               }
+               continue;
+            }
 
-               return VerifyPasetoV3WithPublicInfo(pubKeys[i], message, footer, implicitAssertion, signature);
+            var res = VerifyPasetoV3WithPublicInfo(pubKeys[i], message, footer, implicitAssertion, signature);
+
+            if (!res.Failed)
+            {
+               return res;
             }
          }
 
-         return pubKeys.Count == 0
-            ? new(TokenError.KeyNotFound(new string(keyId)))
-            : new(TokenError.Create(TokenErrorCode.KeyRevoked, $"Key '{new string(keyId)}' is revoked or not found."));
+         return new(TokenError.InvalidSignature());
       }
-
-      for (var i = pubKeys.Count - 1; i >= 0; i--)
+      catch (ObjectDisposedException)
       {
-         if (pubKeys[i].Algorithm != SigningAlgorithm.EcdsaP384Sha384 || pubKeys[i].State == KeyVersionState.Revoked)
-         {
-            continue;
-         }
-
-         var res = VerifyPasetoV3WithPublicInfo(pubKeys[i], message, footer, implicitAssertion, signature);
-
-         if (!res.Failed)
-         {
-            return res;
-         }
+         return new(TokenError.Create(TokenErrorCode.Disposed, "Underlying asymmetric signing key ring has been disposed."));
       }
-
-      return new(TokenError.InvalidSignature());
    }
 
    /// <inheritdoc />
@@ -316,7 +378,16 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
    /// <inheritdoc />
    public IReadOnlyList<AsymmetricPublicKeyInfo> GetPublicKeys()
    {
-      var exported = _signingKeyRing.ExportPublicKeys(_keyName);
+      IReadOnlyList<SigningPublicKeyInfo> exported;
+
+      try
+      {
+         exported = _signingKeyRing.ExportPublicKeys(_keyName);
+      }
+      catch (ObjectDisposedException)
+      {
+         return [];
+      }
 
       if (exported.Count == 0)
       {
@@ -328,9 +399,21 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
       for (var i = 0; i < exported.Count; i++)
       {
          var info = exported[i];
-         var alg = info.Algorithm == SigningAlgorithm.EcdsaP256Sha256
-            ? AsymmetricKeyAlgorithm.EcdsaP256
-            : AsymmetricKeyAlgorithm.EcdsaP384;
+         AsymmetricKeyAlgorithm alg;
+
+         switch (info.Algorithm)
+         {
+            case SigningAlgorithm.EcdsaP256Sha256:
+               alg = AsymmetricKeyAlgorithm.EcdsaP256;
+               break;
+
+            case SigningAlgorithm.EcdsaP384Sha384:
+               alg = AsymmetricKeyAlgorithm.EcdsaP384;
+               break;
+
+            default:
+               continue;
+         }
 
          list.Add(new AsymmetricPublicKeyInfo(
             SecretsSymmetricTokenKeyProvider.FormatKeyId(info.KeyName, info.Version),
@@ -360,9 +443,16 @@ public sealed class SecretsAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProvi
       var compressedPk = ExportCompressedP384FromSpki(info.SubjectPublicKeyInfo);
       var paeLen = ComputePae5Length(compressedPk, PasetoV3PublicHeader, message, footer, implicitAssertion);
       using var paeOwner = SpanOwner<byte>.Allocate(paeLen);
-      EncodePae5(paeOwner.Span, compressedPk, PasetoV3PublicHeader, message, footer, implicitAssertion);
 
-      return VerifyVersionedSignature(SigningAlgorithm.EcdsaP384Sha384, info.Version, paeOwner.Span, signature);
+      try
+      {
+         EncodePae5(paeOwner.Span, compressedPk, PasetoV3PublicHeader, message, footer, implicitAssertion);
+         return VerifyVersionedSignature(SigningAlgorithm.EcdsaP384Sha384, info.Version, paeOwner.Span, signature);
+      }
+      finally
+      {
+         CryptographicOperations.ZeroMemory(paeOwner.Span);
+      }
    }
 
    private Result<string, TokenError> VerifyVersionedSignature(

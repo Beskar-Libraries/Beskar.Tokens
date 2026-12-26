@@ -1,3 +1,4 @@
+using System.Text;
 using System.Threading.Channels;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Interfaces;
@@ -21,12 +22,15 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
 {
    private const int MinPriorityCapacity = 64;
    private const int MaxPriorityBurst = 32;
-   private static readonly TimeSpan SyncDisposeTimeout = TimeSpan.FromSeconds(5);
+   private const int MaxScopeTypeLength = 64;
+   private const int MaxIdentifierLength = 128;
+   private const int MaxMessageLength = 1024;
 
    private readonly IAuditRecorder _auditRecorder;
    private readonly TokenAuditOptions _options;
    private readonly Channel<TokenAuditWorkItem> _priorityChannel;
    private readonly Channel<TokenAuditWorkItem> _routineChannel;
+   private readonly CancellationTokenSource _shutdownCts = new();
    private readonly Task _drainTask;
 
    private long _totalRecorded;
@@ -44,11 +48,16 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
       _auditRecorder = auditRecorder;
       _options = options ?? new TokenAuditOptions();
 
-      ArgumentException.ThrowIfNullOrWhiteSpace(_options.Category);
-      ArgumentException.ThrowIfNullOrWhiteSpace(_options.ScopeType);
-      ArgumentException.ThrowIfNullOrWhiteSpace(_options.DefaultScopeId);
-      ArgumentException.ThrowIfNullOrWhiteSpace(_options.DefaultActorId);
+      ValidateOptionString(_options.Category, MaxIdentifierLength, nameof(options));
+      ValidateOptionString(_options.ScopeType, MaxScopeTypeLength, nameof(options));
+      ValidateOptionString(_options.DefaultScopeId, MaxIdentifierLength, nameof(options));
+      ValidateOptionString(_options.DefaultActorId, MaxIdentifierLength, nameof(options));
       ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.MaxQueuedEvents);
+
+      if (_options.ShutdownDrainTimeout <= TimeSpan.Zero)
+      {
+         throw new ArgumentOutOfRangeException(nameof(options), "ShutdownDrainTimeout must be positive.");
+      }
 
       _priorityChannel = Channel.CreateBounded<TokenAuditWorkItem>(
          new BoundedChannelOptions(Math.Max(MinPriorityCapacity, _options.MaxQueuedEvents))
@@ -66,7 +75,10 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
             FullMode = BoundedChannelFullMode.Wait
          });
 
-      _drainTask = Task.Run(DrainLoopAsync);
+      using (ExecutionContext.SuppressFlow())
+      {
+         _drainTask = Task.Run(DrainLoopAsync);
+      }
    }
 
    /// <summary>Gets the total number of security events recorded into <see cref="IAuditRecorder"/>.</summary>
@@ -168,15 +180,44 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
    /// <inheritdoc />
    public async ValueTask DisposeAsync()
    {
-      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      if (Interlocked.Exchange(ref _disposed, 1) == 0)
       {
-         await _drainTask.ConfigureAwait(false);
+         _priorityChannel.Writer.TryComplete();
+         _routineChannel.Writer.TryComplete();
+
+         try
+         {
+            await _drainTask.WaitAsync(_options.ShutdownDrainTimeout).ConfigureAwait(false);
+         }
+         catch (TimeoutException)
+         {
+            _shutdownCts.Cancel();
+
+            try
+            {
+               await _drainTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+               // ignored
+            }
+         }
+         finally
+         {
+            _shutdownCts.Dispose();
+         }
+
          return;
       }
 
-      _priorityChannel.Writer.TryComplete();
-      _routineChannel.Writer.TryComplete();
-      await _drainTask.ConfigureAwait(false);
+      try
+      {
+         await _drainTask.ConfigureAwait(false);
+      }
+      catch (OperationCanceledException)
+      {
+         // ignored
+      }
    }
 
    /// <inheritdoc />
@@ -186,9 +227,37 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
       {
          _priorityChannel.Writer.TryComplete();
          _routineChannel.Writer.TryComplete();
+
+         if (!_drainTask.Wait(_options.ShutdownDrainTimeout))
+         {
+            _shutdownCts.Cancel();
+
+            try
+            {
+               _drainTask.Wait(TimeSpan.FromSeconds(1));
+            }
+            catch
+            {
+               // ignored
+            }
+         }
+
+         if (_drainTask.IsCompleted)
+         {
+            _shutdownCts.Dispose();
+         }
+
+         return;
       }
 
-      _drainTask.Wait(SyncDisposeTimeout);
+      try
+      {
+         _drainTask.Wait(_options.ShutdownDrainTimeout);
+      }
+      catch
+      {
+         // ignored
+      }
    }
 
    private bool ShouldAuditTokenEvent(in TokenAuditEvent evt)
@@ -218,83 +287,98 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
 
    private async Task DrainLoopAsync()
    {
+      var shutdownToken = _shutdownCts.Token;
       var priorityOpen = true;
       var routineOpen = true;
       Task<bool>? waitPriority = null;
       Task<bool>? waitRoutine = null;
 
-      while (priorityOpen || routineOpen)
+      try
       {
-         var processed = false;
-         var priorityBurst = 0;
-
-         while (priorityOpen && priorityBurst < MaxPriorityBurst && _priorityChannel.Reader.TryRead(out var pItem))
+         while (priorityOpen || routineOpen)
          {
-            processed = true;
-            priorityBurst++;
-            await ProcessItemAsync(pItem).ConfigureAwait(false);
-         }
+            shutdownToken.ThrowIfCancellationRequested();
 
-         if (routineOpen && _routineChannel.Reader.TryRead(out var rItem))
-         {
-            processed = true;
-            await ProcessItemAsync(rItem).ConfigureAwait(false);
-         }
+            var processed = false;
+            var priorityBurst = 0;
 
-         if (processed)
-         {
-            continue;
-         }
-
-         if (waitPriority is { IsCompleted: true })
-         {
-            if (waitPriority.IsCompletedSuccessfully && !waitPriority.Result)
+            while (priorityOpen && priorityBurst < MaxPriorityBurst && _priorityChannel.Reader.TryRead(out var pItem))
             {
-               priorityOpen = false;
+               processed = true;
+               priorityBurst++;
+               await ProcessItemAsync(pItem, shutdownToken).ConfigureAwait(false);
             }
 
-            waitPriority = null;
-         }
-
-         if (waitRoutine is { IsCompleted: true })
-         {
-            if (waitRoutine.IsCompletedSuccessfully && !waitRoutine.Result)
+            if (routineOpen && _routineChannel.Reader.TryRead(out var rItem))
             {
-               routineOpen = false;
+               processed = true;
+               await ProcessItemAsync(rItem, shutdownToken).ConfigureAwait(false);
             }
 
-            waitRoutine = null;
-         }
+            if (processed)
+            {
+               continue;
+            }
 
-         if (!priorityOpen && !routineOpen)
-         {
-            break;
-         }
+            if (waitPriority is { IsCompleted: true })
+            {
+               if (waitPriority.IsCompletedSuccessfully && !waitPriority.Result)
+               {
+                  priorityOpen = false;
+               }
 
-         if (priorityOpen && routineOpen)
-         {
-            waitPriority ??= _priorityChannel.Reader.WaitToReadAsync(CancellationToken.None).AsTask();
-            waitRoutine ??= _routineChannel.Reader.WaitToReadAsync(CancellationToken.None).AsTask();
-            await Task.WhenAny(waitPriority, waitRoutine).ConfigureAwait(false);
+               waitPriority = null;
+            }
+
+            if (waitRoutine is { IsCompleted: true })
+            {
+               if (waitRoutine.IsCompletedSuccessfully && !waitRoutine.Result)
+               {
+                  routineOpen = false;
+               }
+
+               waitRoutine = null;
+            }
+
+            if (!priorityOpen && !routineOpen)
+            {
+               break;
+            }
+
+            if (priorityOpen && routineOpen)
+            {
+               waitPriority ??= _priorityChannel.Reader.WaitToReadAsync(shutdownToken).AsTask();
+               waitRoutine ??= _routineChannel.Reader.WaitToReadAsync(shutdownToken).AsTask();
+               await Task.WhenAny(waitPriority, waitRoutine).ConfigureAwait(false);
+            }
+            else if (priorityOpen)
+            {
+               priorityOpen = waitPriority is not null
+                  ? await waitPriority.ConfigureAwait(false)
+                  : await _priorityChannel.Reader.WaitToReadAsync(shutdownToken).ConfigureAwait(false);
+               waitPriority = null;
+            }
+            else
+            {
+               routineOpen = waitRoutine is not null
+                  ? await waitRoutine.ConfigureAwait(false)
+                  : await _routineChannel.Reader.WaitToReadAsync(shutdownToken).ConfigureAwait(false);
+               waitRoutine = null;
+            }
          }
-         else if (priorityOpen)
-         {
-            priorityOpen = waitPriority is not null
-               ? await waitPriority.ConfigureAwait(false)
-               : await _priorityChannel.Reader.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false);
-            waitPriority = null;
-         }
-         else
-         {
-            routineOpen = waitRoutine is not null
-               ? await waitRoutine.ConfigureAwait(false)
-               : await _routineChannel.Reader.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false);
-            waitRoutine = null;
-         }
+      }
+      catch (OperationCanceledException) when (shutdownToken.IsCancellationRequested)
+      {
+         // ignored
+      }
+      finally
+      {
+         CancelPendingBarriers(_priorityChannel);
+         CancelPendingBarriers(_routineChannel);
       }
    }
 
-   private async ValueTask ProcessItemAsync(TokenAuditWorkItem item)
+   private async ValueTask ProcessItemAsync(TokenAuditWorkItem item, CancellationToken shutdownToken)
    {
       if (item.FlushBarrier is not null)
       {
@@ -308,51 +392,74 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
          {
             var evt = item.TokenEvent;
             var eventCode = $"auth.{evt.Action.ToFastString()}";
-            var severity = !evt.Succeeded || evt.Action is TokenAuditAction.ApiKeyRevoked or TokenAuditAction.TokenRevoked or TokenAuditAction.TotpLockedOut
+            var severity = !evt.Succeeded
+               || evt.Action is TokenAuditAction.ApiKeyRevoked
+                  or TokenAuditAction.TokenRevoked
+                  or TokenAuditAction.TotpLockedOut
+                  or TokenAuditAction.RecoveryCodeConsumed
                ? _options.SecuritySeverity
-               : evt.Action is TokenAuditAction.ApiKeyCreated or TokenAuditAction.ApiKeyRotated or TokenAuditAction.TotpEnrolled or TokenAuditAction.RecoveryCodesGenerated or TokenAuditAction.PasswordRehashed
+               : evt.Action is TokenAuditAction.ApiKeyCreated
+                  or TokenAuditAction.ApiKeyRotated
+                  or TokenAuditAction.TotpEnrolled
+                  or TokenAuditAction.RecoveryCodesGenerated
+                  or TokenAuditAction.PasswordRehashed
                   ? _options.MutationSeverity
                   : _options.RoutineSeverity;
 
-            var message = evt.Succeeded
-               ? $"Auth event '{evt.Action.ToFastString()}' ({evt.Format.ToFastString()}) succeeded."
-               : $"Auth event '{evt.Action.ToFastString()}' ({evt.Format.ToFastString()}) failed ({evt.ErrorCode.ToFastString()}).";
+            var scopeId = SanitizeIdentifierOrFallback(evt.TenantId, _options.DefaultScopeId);
+            var actorId = SanitizeIdentifierOrFallback(evt.SubjectId, _options.DefaultActorId);
+            var targetId = SanitizeOptionalIdentifier(evt.TokenId ?? evt.KeyId);
+            var message = SanitizeAndTruncate(
+               evt.Succeeded
+                  ? $"Auth event '{evt.Action.ToFastString()}' ({evt.Format.ToFastString()}) succeeded."
+                  : $"Auth event '{evt.Action.ToFastString()}' ({evt.Format.ToFastString()}) failed ({evt.ErrorCode.ToFastString()}).",
+               MaxMessageLength);
 
             await _auditRecorder.RecordRawAsync(
                eventCode: eventCode,
                scopeType: _options.ScopeType,
-               scopeId: string.IsNullOrWhiteSpace(evt.TenantId) ? _options.DefaultScopeId : evt.TenantId,
-               actorId: string.IsNullOrWhiteSpace(evt.SubjectId) ? _options.DefaultActorId : evt.SubjectId,
-               targetId: evt.TokenId ?? evt.KeyId,
+               scopeId: scopeId,
+               actorId: actorId,
+               targetId: targetId,
                fields: (ref AuditExtraFieldsWriter fields) => WriteTokenFields(ref fields, in evt),
                message: message,
                severity: severity,
                category: _options.Category,
-               ct: CancellationToken.None).ConfigureAwait(false);
+               ct: shutdownToken).ConfigureAwait(false);
          }
          else
          {
             var evt = item.PermissionEvent;
             var eventCode = evt.IsAllowed ? "auth.permission.allowed" : "auth.permission.denied";
             var severity = evt.IsAllowed ? _options.RoutineSeverity : _options.SecuritySeverity;
-            var message = evt.IsAllowed
-               ? $"Permission check allowed on '{evt.Resource ?? "resource"}'."
-               : $"Permission check denied ({evt.DenyReason.ToFastString()}) on '{evt.Resource ?? "resource"}'.";
+            var scopeId = SanitizeIdentifierOrFallback(evt.TenantId, _options.DefaultScopeId);
+            var actorId = SanitizeIdentifierOrFallback(evt.SubjectId, _options.DefaultActorId);
+            var targetId = SanitizeOptionalIdentifier(evt.Resource);
+            var safeResource = targetId ?? "resource";
+            var message = SanitizeAndTruncate(
+               evt.IsAllowed
+                  ? $"Permission check allowed on '{safeResource}'."
+                  : $"Permission check denied ({evt.DenyReason.ToFastString()}) on '{safeResource}'.",
+               MaxMessageLength);
 
             await _auditRecorder.RecordRawAsync(
                eventCode: eventCode,
                scopeType: _options.ScopeType,
-               scopeId: string.IsNullOrWhiteSpace(evt.TenantId) ? _options.DefaultScopeId : evt.TenantId,
-               actorId: string.IsNullOrWhiteSpace(evt.SubjectId) ? _options.DefaultActorId : evt.SubjectId,
-               targetId: evt.Resource,
+               scopeId: scopeId,
+               actorId: actorId,
+               targetId: targetId,
                fields: (ref AuditExtraFieldsWriter fields) => WritePermissionFields(ref fields, in evt),
                message: message,
                severity: severity,
                category: _options.Category,
-               ct: CancellationToken.None).ConfigureAwait(false);
+               ct: shutdownToken).ConfigureAwait(false);
          }
 
          Interlocked.Increment(ref _totalRecorded);
+      }
+      catch (OperationCanceledException) when (shutdownToken.IsCancellationRequested)
+      {
+         throw;
       }
       catch (Exception ex)
       {
@@ -369,6 +476,103 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
       }
    }
 
+   private static void CancelPendingBarriers(Channel<TokenAuditWorkItem> channel)
+   {
+      while (channel.Reader.TryRead(out var remaining))
+      {
+         remaining.FlushBarrier?.TrySetCanceled();
+      }
+   }
+
+   private static void ValidateOptionString(string value, int maxLength, string paramName)
+   {
+      ArgumentException.ThrowIfNullOrWhiteSpace(value, paramName);
+
+      if (value.Length > maxLength)
+      {
+         throw new ArgumentException($"Audit option value exceeds maximum length of {maxLength} characters.", paramName);
+      }
+
+      for (var i = 0; i < value.Length; i++)
+      {
+         if (char.IsControl(value[i]))
+         {
+            throw new ArgumentException("Audit option value cannot contain control characters.", paramName);
+         }
+      }
+   }
+
+   private static string SanitizeIdentifierOrFallback(string? value, string fallback)
+   {
+      var sanitized = SanitizeOptionalIdentifier(value);
+      return string.IsNullOrWhiteSpace(sanitized) ? fallback : sanitized;
+   }
+
+   private static string? SanitizeOptionalIdentifier(string? value)
+   {
+      if (string.IsNullOrWhiteSpace(value))
+      {
+         return null;
+      }
+
+      var sanitized = SanitizeAndTruncate(value, MaxIdentifierLength);
+      return string.IsNullOrWhiteSpace(sanitized) ? null : sanitized;
+   }
+
+   private static string SanitizeAndTruncate(string value, int maxLength)
+   {
+      var needsSanitize = value.Length > maxLength;
+
+      if (!needsSanitize)
+      {
+         for (var i = 0; i < value.Length; i++)
+         {
+            if (char.IsControl(value[i]))
+            {
+               needsSanitize = true;
+               break;
+            }
+         }
+      }
+
+      if (!needsSanitize)
+      {
+         return value;
+      }
+
+      var sb = new StringBuilder(Math.Min(value.Length, maxLength));
+
+      for (var i = 0; i < value.Length && sb.Length < maxLength; i++)
+      {
+         var ch = value[i];
+
+         if (char.IsControl(ch))
+         {
+            continue;
+         }
+
+         if (char.IsHighSurrogate(ch))
+         {
+            if (i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]) && sb.Length + 2 <= maxLength)
+            {
+               sb.Append(ch);
+               sb.Append(value[++i]);
+            }
+
+            continue;
+         }
+
+         if (char.IsLowSurrogate(ch))
+         {
+            continue;
+         }
+
+         sb.Append(ch);
+      }
+
+      return sb.ToString();
+   }
+
    private static void WriteTokenFields(ref AuditExtraFieldsWriter fields, in TokenAuditEvent evt)
    {
       fields.Add("action", evt.Action.ToFastString());
@@ -378,12 +582,12 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
 
       if (!string.IsNullOrEmpty(evt.TokenId))
       {
-         fields.Add("tokenId", evt.TokenId);
+         fields.Add("tokenId", SanitizeAndTruncate(evt.TokenId, MaxIdentifierLength));
       }
 
       if (!string.IsNullOrEmpty(evt.KeyId))
       {
-         fields.Add("keyId", evt.KeyId);
+         fields.Add("keyId", SanitizeAndTruncate(evt.KeyId, MaxIdentifierLength));
       }
 
       if (evt.ErrorCode != TokenErrorCode.None)
@@ -400,17 +604,17 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
 
       if (!string.IsNullOrEmpty(evt.Action))
       {
-         fields.Add("action", evt.Action);
+         fields.Add("action", SanitizeAndTruncate(evt.Action, MaxIdentifierLength));
       }
 
       if (!string.IsNullOrEmpty(evt.RequiredScopes))
       {
-         fields.Add("requiredScopes", evt.RequiredScopes);
+         fields.Add("requiredScopes", SanitizeAndTruncate(evt.RequiredScopes, MaxMessageLength));
       }
 
       if (!string.IsNullOrEmpty(evt.MissingScopes))
       {
-         fields.Add("missingScopes", evt.MissingScopes);
+         fields.Add("missingScopes", SanitizeAndTruncate(evt.MissingScopes, MaxMessageLength));
       }
    }
 }

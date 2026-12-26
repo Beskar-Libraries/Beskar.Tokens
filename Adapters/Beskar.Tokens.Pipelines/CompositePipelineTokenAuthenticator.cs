@@ -18,6 +18,8 @@ public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
    /// <summary>Scope prefix used when embedding a compact compiled permission mask onto <see cref="PipelinePrincipal.Scopes"/>.</summary>
    public const string PermissionMaskScopePrefix = "prm:";
 
+   private const string StrippedReservedScopeSentinel = "__beskar_reserved_scope_stripped__";
+
    private readonly IJwtTokenService? _jwtService;
    private readonly IPasetoTokenService? _pasetoService;
    private readonly IApiKeyService? _apiKeyService;
@@ -219,9 +221,9 @@ public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
             var task = _apiKeyService.ValidateAsync(mem, _options.ApiKeyValidation);
             var res = task.IsCompletedSuccessfully
                ? task.Result
-               : Task.Run(() => task.AsTask()).GetAwaiter().GetResult();
+               : task.AsTask().GetAwaiter().GetResult();
 
-            if (res.Failed)
+            if (res.Failed || string.IsNullOrWhiteSpace(res.Success.Record.OwnerId))
             {
                return false;
             }
@@ -236,7 +238,13 @@ public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
                scopes,
                rec.ExpiresAtUtc ?? DateTimeOffset.MaxValue,
                rec.PublicId);
+            PipelinePrincipalOrigin.MarkApiKey(principal);
             return true;
+         }
+         catch
+         {
+            principal = null;
+            return false;
          }
          finally
          {
@@ -277,6 +285,11 @@ public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
       {
          var s = allScopes[i];
 
+         if (string.IsNullOrWhiteSpace(s))
+         {
+            continue;
+         }
+
          if (s.StartsWith(PermissionMaskScopePrefix, StringComparison.OrdinalIgnoreCase))
          {
             if (permissionMask is not null)
@@ -284,7 +297,14 @@ public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
                throw new ArgumentException("Principal scopes cannot contain multiple embedded permission masks.", nameof(allScopes));
             }
 
-            permissionMask = s[PermissionMaskScopePrefix.Length..];
+            var rawMask = s[PermissionMaskScopePrefix.Length..];
+
+            if (string.IsNullOrWhiteSpace(rawMask))
+            {
+               throw new ArgumentException("Embedded permission mask scope cannot be empty.", nameof(allScopes));
+            }
+
+            permissionMask = rawMask;
          }
          else
          {
@@ -298,26 +318,35 @@ public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
    private static string[] AppendMaskScopeIfPresent(string[] scopes, string? permissionMask)
    {
       var cleanCount = 0;
+      var hadReservedPrefix = false;
 
       for (var i = 0; i < scopes.Length; i++)
       {
          var scope = scopes[i];
 
-         if (!string.IsNullOrEmpty(scope)
-            && !scope.StartsWith(PermissionMaskScopePrefix, StringComparison.OrdinalIgnoreCase))
+         if (string.IsNullOrEmpty(scope))
          {
-            cleanCount++;
+            continue;
          }
+
+         if (scope.StartsWith(PermissionMaskScopePrefix, StringComparison.OrdinalIgnoreCase))
+         {
+            hadReservedPrefix = true;
+            continue;
+         }
+
+         cleanCount++;
       }
 
       var hasMask = !string.IsNullOrEmpty(permissionMask);
+      var needsAttenuationSentinel = hadReservedPrefix && cleanCount == 0;
 
-      if (!hasMask && cleanCount == scopes.Length)
+      if (!hasMask && !needsAttenuationSentinel && cleanCount == scopes.Length)
       {
          return scopes;
       }
 
-      var result = new string[cleanCount + (hasMask ? 1 : 0)];
+      var result = new string[cleanCount + (needsAttenuationSentinel ? 1 : 0) + (hasMask ? 1 : 0)];
       var pos = 0;
 
       for (var i = 0; i < scopes.Length; i++)
@@ -329,6 +358,11 @@ public sealed class CompositePipelineTokenAuthenticator : ITokenAuthenticator
          {
             result[pos++] = scope;
          }
+      }
+
+      if (needsAttenuationSentinel)
+      {
+         result[pos++] = StrippedReservedScopeSentinel;
       }
 
       if (hasMask)

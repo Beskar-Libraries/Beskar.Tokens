@@ -64,6 +64,13 @@ public sealed record ScopedPermissionEvaluationRequest<TMask>
    /// </summary>
    public bool TreatTokenScopesAsGrants { get; init; }
 
+   /// <summary>
+   /// Gets or initializes whether directory/database role memberships, overrides, and subject-wide MFA elevations
+   /// should be resolved for <see cref="SubjectId"/> (defaults to <see langword="true"/>; set to <see langword="false"/>
+   /// for capability-bounded credentials such as API keys so they cannot inherit owner privileges).
+   /// </summary>
+   public bool ResolveSubjectDirectoryPermissions { get; init; } = true;
+
    /// <summary>Gets or initializes whether compile-time permission implications should be expanded.</summary>
    public bool ExpandImplications { get; init; } = true;
 

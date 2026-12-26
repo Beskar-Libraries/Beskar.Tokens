@@ -30,6 +30,9 @@ public sealed class TokenAuditOptions
    /// <summary>Gets or sets the maximum number of queued events per priority lane (defaults to 4,096).</summary>
    public int MaxQueuedEvents { get; init; } = 4096;
 
+   /// <summary>Gets or sets the maximum graceful drain duration before canceling in-flight audit writes during disposal (defaults to 5 seconds).</summary>
+   public TimeSpan ShutdownDrainTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
    /// <summary>Gets or sets the severity applied to routine authentication events.</summary>
    public AuditSeverity RoutineSeverity { get; init; } = AuditSeverity.Info;
 

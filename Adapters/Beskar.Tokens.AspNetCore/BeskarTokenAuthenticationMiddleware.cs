@@ -1,9 +1,10 @@
+using System.Runtime.CompilerServices;
 using System.Text;
-using Beskar.Tokens.ApiKeys;
 using Beskar.Tokens.Contracts.Enums;
 using Beskar.Tokens.Contracts.Interfaces;
 using Beskar.Tokens.Contracts.Models;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Beskar.Tokens.AspNetCore;
 
@@ -19,7 +20,17 @@ public sealed class BeskarTokenAuthenticationMiddleware
    private readonly IApiKeyService? _apiKeyService;
    private readonly BeskarTokenAuthOptions _options;
 
-   /// <summary>Initializes a new <see cref="BeskarTokenAuthenticationMiddleware"/>.</summary>
+   /// <summary>Initializes a new <see cref="BeskarTokenAuthenticationMiddleware"/> resolving optional token services per request from DI.</summary>
+   [ActivatorUtilitiesConstructor]
+   [OverloadResolutionPriority(1)]
+   public BeskarTokenAuthenticationMiddleware(
+      RequestDelegate next,
+      BeskarTokenAuthOptions? options = null)
+      : this(next, jwtService: null, pasetoService: null, apiKeyService: null, options: options)
+   {
+   }
+
+   /// <summary>Initializes a new <see cref="BeskarTokenAuthenticationMiddleware"/> with explicit service instances.</summary>
    public BeskarTokenAuthenticationMiddleware(
       RequestDelegate next,
       IJwtTokenService? jwtService = null,
@@ -45,6 +56,10 @@ public sealed class BeskarTokenAuthenticationMiddleware
    public async Task InvokeAsync(HttpContext context)
    {
       context.Items[BeskarAuthContext.HttpContextItemKey] = BeskarAuthContext.Anonymous;
+
+      var jwtService = _jwtService ?? context.RequestServices?.GetService<IJwtTokenService>();
+      var pasetoService = _pasetoService ?? context.RequestServices?.GetService<IPasetoTokenService>();
+      var apiKeyService = _apiKeyService ?? context.RequestServices?.GetService<IApiKeyService>();
 
       var hasApiKeyHeader = context.Request.Headers.TryGetValue(_options.ApiKeyHeaderName, out var apiKeyValues)
          && apiKeyValues.Count > 0;
@@ -85,7 +100,7 @@ public sealed class BeskarTokenAuthenticationMiddleware
                   return;
                }
             }
-            else if (_apiKeyService is null)
+            else if (apiKeyService is null)
             {
                if (_options.RejectInvalidCredentialsImmediately)
                {
@@ -95,22 +110,15 @@ public sealed class BeskarTokenAuthenticationMiddleware
             }
             else
             {
-               var req = new ApiKeyValidationRequest
-               {
-                  ExpectedPrefix = _options.ApiKeyValidation?.ExpectedPrefix,
-                  ExpectedEnvironment = _options.ApiKeyValidation?.ExpectedEnvironment,
-                  RequiredScopes = _options.ApiKeyValidation?.RequiredScopes ?? [],
-                  RemoteIpAddress = context.Connection.RemoteIpAddress?.ToString(),
-                  Origin = ExtractSingleOriginHeader(context)
-               };
+               var req = BuildApiKeyValidationRequest(context);
+               var res = await apiKeyService.ValidateAsync(rawHeader.AsMemory(start, length), req, context.RequestAborted).ConfigureAwait(false);
 
-               var res = await _apiKeyService.ValidateAsync(rawHeader.AsMemory(start, length), req, context.RequestAborted).ConfigureAwait(false);
-
-               if (res.Failed)
+               if (res.Failed || string.IsNullOrWhiteSpace(res.Success.Record.OwnerId))
                {
                   if (_options.RejectInvalidCredentialsImmediately)
                   {
-                     await WriteUnauthorizedAsync(context, res.Error.Code).ConfigureAwait(false);
+                     var errCode = res.Failed ? res.Error.Code : TokenErrorCode.InvalidPayload;
+                     await WriteUnauthorizedAsync(context, errCode).ConfigureAwait(false);
                      return;
                   }
                }
@@ -161,7 +169,13 @@ public sealed class BeskarTokenAuthenticationMiddleware
             }
             else
             {
-               var authOutcome = await AuthenticateBearerAsync(rawAuth.AsMemory(start, length), context, allowApiKeys: true).ConfigureAwait(false);
+               var authOutcome = await AuthenticateBearerAsync(
+                  rawAuth.AsMemory(start, length),
+                  context,
+                  jwtService,
+                  pasetoService,
+                  apiKeyService,
+                  allowApiKeys: true).ConfigureAwait(false);
 
                if (authOutcome is not null)
                {
@@ -179,7 +193,9 @@ public sealed class BeskarTokenAuthenticationMiddleware
          && context.Request.Cookies.TryGetValue(_options.SessionCookieName, out var cookieToken)
          && !string.IsNullOrWhiteSpace(cookieToken))
       {
-         if (_options.EnforceCookieCsrfProtection && IsUnsafeMethod(context.Request.Method) && !IsValidSameOriginRequest(context, _options.RequireOriginHeadersForCookieWrites))
+         if (_options.EnforceCookieCsrfProtection
+            && RequiresCookieCsrfValidation(context)
+            && !IsValidSameOriginRequest(context, _options.RequireOriginHeadersForCookieWrites))
          {
             await WriteCsrfForbiddenAsync(context).ConfigureAwait(false);
             return;
@@ -195,7 +211,13 @@ public sealed class BeskarTokenAuthenticationMiddleware
          }
          else
          {
-            var authOutcome = await AuthenticateBearerAsync(cookieToken.AsMemory(cookieStart, cookieLen), context, allowApiKeys: false).ConfigureAwait(false);
+            var authOutcome = await AuthenticateBearerAsync(
+               cookieToken.AsMemory(cookieStart, cookieLen),
+               context,
+               jwtService,
+               pasetoService,
+               apiKeyService,
+               allowApiKeys: false).ConfigureAwait(false);
 
             if (authOutcome is not null)
             {
@@ -211,14 +233,20 @@ public sealed class BeskarTokenAuthenticationMiddleware
       await _next(context).ConfigureAwait(false);
    }
 
-   private async ValueTask<BeskarAuthContext?> AuthenticateBearerAsync(ReadOnlyMemory<char> bearerMemory, HttpContext context, bool allowApiKeys)
+   private async ValueTask<BeskarAuthContext?> AuthenticateBearerAsync(
+      ReadOnlyMemory<char> bearerMemory,
+      HttpContext context,
+      IJwtTokenService? jwtService,
+      IPasetoTokenService? pasetoService,
+      IApiKeyService? apiKeyService,
+      bool allowApiKeys)
    {
       var bearer = bearerMemory.Span;
 
-      if (_pasetoService is not null
+      if (pasetoService is not null
          && (bearer.StartsWith("v4.", StringComparison.Ordinal) || bearer.StartsWith("v3.", StringComparison.Ordinal)))
       {
-         var res = _pasetoService.Validate(bearer, _options.PasetoValidation);
+         var res = pasetoService.Validate(bearer, _options.PasetoValidation);
 
          if (res.Failed || string.IsNullOrWhiteSpace(res.Success.Subject))
          {
@@ -246,17 +274,19 @@ public sealed class BeskarTokenAuthenticationMiddleware
             Scopes = v.Scopes,
             Roles = v.Roles,
             PermissionMaskRaw = v.PermissionMask,
-            MfaVerifiedAtUtc = hasMfaAmr ? (v.AuthTimeUtc ?? v.IssuedAtUtc) : null,
+            MfaVerifiedAtUtc = hasMfaAmr
+               ? (v.AuthTimeUtc ?? (_options.AllowIssuedAtFallbackForMfaTime ? v.IssuedAtUtc : null))
+               : null,
             ExpiresAtUtc = v.ExpiresAtUtc
          };
       }
 
-      if (_jwtService is not null
+      if (jwtService is not null
          && !bearer.StartsWith("v4.", StringComparison.Ordinal)
          && !bearer.StartsWith("v3.", StringComparison.Ordinal)
          && HasTwoDots(bearer))
       {
-         var res = _jwtService.Validate(bearer, _options.JwtValidation);
+         var res = jwtService.Validate(bearer, _options.JwtValidation);
 
          if (res.Failed || string.IsNullOrWhiteSpace(res.Success.Subject))
          {
@@ -282,29 +312,29 @@ public sealed class BeskarTokenAuthenticationMiddleware
             Scopes = v.Scopes,
             Roles = v.Roles,
             PermissionMaskRaw = v.PermissionMask,
-            MfaVerifiedAtUtc = hasMfaAmr ? (v.AuthTimeUtc ?? v.IssuedAtUtc) : null,
+            MfaVerifiedAtUtc = hasMfaAmr
+               ? (v.AuthTimeUtc ?? (_options.AllowIssuedAtFallbackForMfaTime ? v.IssuedAtUtc : null))
+               : null,
             ExpiresAtUtc = v.ExpiresAtUtc
          };
       }
 
-      if (allowApiKeys && _apiKeyService is not null && ApiKeyParser.TryParse(bearerMemory.Span, out _, out _))
+      if (allowApiKeys
+         && apiKeyService is not null
+         && !bearer.StartsWith("v4.", StringComparison.Ordinal)
+         && !bearer.StartsWith("v3.", StringComparison.Ordinal)
+         && !HasTwoDots(bearer)
+         && HasApiKeyShape(bearer))
       {
-         var req = new ApiKeyValidationRequest
-         {
-            ExpectedPrefix = _options.ApiKeyValidation?.ExpectedPrefix,
-            ExpectedEnvironment = _options.ApiKeyValidation?.ExpectedEnvironment,
-            RequiredScopes = _options.ApiKeyValidation?.RequiredScopes ?? [],
-            RemoteIpAddress = context.Connection.RemoteIpAddress?.ToString(),
-            Origin = ExtractSingleOriginHeader(context)
-         };
+         var req = BuildApiKeyValidationRequest(context);
+         var res = await apiKeyService.ValidateAsync(bearerMemory, req, context.RequestAborted).ConfigureAwait(false);
 
-         var res = await _apiKeyService.ValidateAsync(bearerMemory, req, context.RequestAborted).ConfigureAwait(false);
-
-         if (res.Failed)
+         if (res.Failed || string.IsNullOrWhiteSpace(res.Success.Record.OwnerId))
          {
             if (_options.RejectInvalidCredentialsImmediately)
             {
-               await WriteUnauthorizedAsync(context, res.Error.Code).ConfigureAwait(false);
+               var errCode = res.Failed ? res.Error.Code : TokenErrorCode.InvalidPayload;
+               await WriteUnauthorizedAsync(context, errCode).ConfigureAwait(false);
             }
 
             return null;
@@ -331,6 +361,31 @@ public sealed class BeskarTokenAuthenticationMiddleware
       }
 
       return null;
+   }
+
+   private ApiKeyValidationRequest BuildApiKeyValidationRequest(HttpContext context)
+      => new()
+      {
+         ExpectedPrefix = _options.ApiKeyValidation?.ExpectedPrefix,
+         ExpectedEnvironment = _options.ApiKeyValidation?.ExpectedEnvironment,
+         ExpectedCustomEnvironmentLabel = _options.ApiKeyValidation?.ExpectedCustomEnvironmentLabel,
+         RequiredScopes = _options.ApiKeyValidation?.RequiredScopes ?? [],
+         UpdateLastUsed = _options.ApiKeyValidation?.UpdateLastUsed ?? true,
+         RemoteIpAddress = context.Connection.RemoteIpAddress?.ToString(),
+         Origin = ExtractSingleOriginHeader(context)
+      };
+
+   private static bool HasApiKeyShape(ReadOnlySpan<char> span)
+   {
+      var first = span.IndexOf('_');
+
+      if (first <= 0 || first + 2 >= span.Length)
+      {
+         return false;
+      }
+
+      var second = span[(first + 1)..].IndexOf('_');
+      return second > 0 && first + 1 + second + 1 < span.Length;
    }
 
    private static bool HasMfaAuthMethod(string[] authMethods)
@@ -403,6 +458,11 @@ public sealed class BeskarTokenAuthenticationMiddleware
       }
    }
 
+   private static bool RequiresCookieCsrfValidation(HttpContext context)
+      => IsUnsafeMethod(context.Request.Method)
+         || context.WebSockets.IsWebSocketRequest
+         || context.Request.Headers.ContainsKey("Upgrade");
+
    private static bool IsUnsafeMethod(string method)
       => !(HttpMethods.IsGet(method)
          || HttpMethods.IsHead(method)
@@ -430,34 +490,57 @@ public sealed class BeskarTokenAuthenticationMiddleware
 
       if (hasOrigin)
       {
-         if (originValues.Count > 1 || !context.Request.Host.HasValue)
-         {
-            return false;
-         }
-
-         var origin = originValues[0];
-         var expectedRaw = $"{context.Request.Scheme}://{context.Request.Host.Value}";
-
-         if (!Uri.TryCreate(origin, UriKind.Absolute, out var originUri)
-            || !Uri.TryCreate(expectedRaw, UriKind.Absolute, out var expectedUri)
-            || !string.IsNullOrEmpty(originUri.UserInfo)
-            || !string.IsNullOrEmpty(originUri.Query)
-            || !string.IsNullOrEmpty(originUri.Fragment)
-            || !string.Equals(originUri.AbsolutePath, "/", StringComparison.Ordinal)
-            || !string.Equals(originUri.Scheme, expectedUri.Scheme, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(originUri.IdnHost, expectedUri.IdnHost, StringComparison.OrdinalIgnoreCase)
-            || originUri.Port != expectedUri.Port)
+         if (originValues.Count > 1 || !IsSameOriginUri(originValues[0], context, requireRootPathOnly: true))
          {
             return false;
          }
       }
 
-      if (requireOriginHeaders && !hasSecFetchSite && !hasOrigin)
+      var hasReferer = context.Request.Headers.TryGetValue("Referer", out var refererValues) && refererValues.Count > 0;
+
+      if (hasReferer)
+      {
+         if (refererValues.Count > 1 || !IsSameOriginUri(refererValues[0], context, requireRootPathOnly: false))
+         {
+            return false;
+         }
+      }
+
+      if (requireOriginHeaders && !hasSecFetchSite && !hasOrigin && !hasReferer)
       {
          return false;
       }
 
       return true;
+   }
+
+   private static bool IsSameOriginUri(string? rawUri, HttpContext context, bool requireRootPathOnly)
+   {
+      if (string.IsNullOrWhiteSpace(rawUri) || !context.Request.Host.HasValue)
+      {
+         return false;
+      }
+
+      var expectedRaw = $"{context.Request.Scheme}://{context.Request.Host.Value}";
+
+      if (!Uri.TryCreate(rawUri, UriKind.Absolute, out var candidateUri)
+         || !Uri.TryCreate(expectedRaw, UriKind.Absolute, out var expectedUri)
+         || !string.IsNullOrEmpty(candidateUri.UserInfo))
+      {
+         return false;
+      }
+
+      if (requireRootPathOnly
+         && (!string.IsNullOrEmpty(candidateUri.Query)
+            || !string.IsNullOrEmpty(candidateUri.Fragment)
+            || !string.Equals(candidateUri.AbsolutePath, "/", StringComparison.Ordinal)))
+      {
+         return false;
+      }
+
+      return string.Equals(candidateUri.Scheme, expectedUri.Scheme, StringComparison.OrdinalIgnoreCase)
+         && string.Equals(candidateUri.IdnHost, expectedUri.IdnHost, StringComparison.OrdinalIgnoreCase)
+         && candidateUri.Port == expectedUri.Port;
    }
 
    private static async Task WriteCsrfForbiddenAsync(HttpContext context)
