@@ -261,15 +261,14 @@ public readonly struct PermissionMask512 : IPermissionMask<PermissionMask512>
    /// <inheritdoc />
    [MethodImpl(MethodImplOptions.AggressiveInlining)]
    public bool HasAny(PermissionMask512 required)
-      => required.IsEmpty
-         || ((_low[0].RawValue & required._low[0].RawValue)
-            | (_low[1].RawValue & required._low[1].RawValue)
-            | (_low[2].RawValue & required._low[2].RawValue)
-            | (_low[3].RawValue & required._low[3].RawValue)
-            | (_high[0].RawValue & required._high[0].RawValue)
-            | (_high[1].RawValue & required._high[1].RawValue)
-            | (_high[2].RawValue & required._high[2].RawValue)
-            | (_high[3].RawValue & required._high[3].RawValue)) != 0;
+      => ((_low[0].RawValue & required._low[0].RawValue)
+         | (_low[1].RawValue & required._low[1].RawValue)
+         | (_low[2].RawValue & required._low[2].RawValue)
+         | (_low[3].RawValue & required._low[3].RawValue)
+         | (_high[0].RawValue & required._high[0].RawValue)
+         | (_high[1].RawValue & required._high[1].RawValue)
+         | (_high[2].RawValue & required._high[2].RawValue)
+         | (_high[3].RawValue & required._high[3].RawValue)) != 0;
 
    /// <inheritdoc />
    [MethodImpl(MethodImplOptions.AggressiveInlining)]

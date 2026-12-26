@@ -31,7 +31,7 @@ public interface IPermissionMask<TSelf> : IEquatable<TSelf>, ISpanFormattable, I
    /// <summary>Returns <see langword="true"/> when every bit in <paramref name="required"/> is set in this mask.</summary>
    public bool HasAll(TSelf required);
 
-   /// <summary>Returns <see langword="true"/> when at least one bit in <paramref name="required"/> is set in this mask (or <paramref name="required"/> is empty).</summary>
+   /// <summary>Returns <see langword="true"/> when at least one bit in <paramref name="required"/> is set in this mask (returns <see langword="false"/> when <paramref name="required"/> is empty).</summary>
    public bool HasAny(TSelf required);
 
    /// <summary>Returns <see langword="true"/> when none of the bits in <paramref name="forbidden"/> are set in this mask.</summary>

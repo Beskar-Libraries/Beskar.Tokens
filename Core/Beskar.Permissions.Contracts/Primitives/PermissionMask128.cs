@@ -138,8 +138,7 @@ public readonly struct PermissionMask128 : IPermissionMask<PermissionMask128>
    /// <inheritdoc />
    [MethodImpl(MethodImplOptions.AggressiveInlining)]
    public bool HasAny(PermissionMask128 required)
-      => required.IsEmpty
-         || ((_flags[0].RawValue & required._flags[0].RawValue) | (_flags[1].RawValue & required._flags[1].RawValue)) != 0;
+      => ((_flags[0].RawValue & required._flags[0].RawValue) | (_flags[1].RawValue & required._flags[1].RawValue)) != 0;
 
    /// <inheritdoc />
    [MethodImpl(MethodImplOptions.AggressiveInlining)]

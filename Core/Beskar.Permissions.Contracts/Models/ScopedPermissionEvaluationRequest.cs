@@ -57,6 +57,13 @@ public sealed record ScopedPermissionEvaluationRequest<TMask>
    /// <summary>Gets or initializes whether <see cref="TokenScopes"/> attenuate effective permissions when non-empty.</summary>
    public bool AttenuateByTokenScopes { get; init; } = true;
 
+   /// <summary>
+   /// Gets or initializes whether <see cref="TokenScopes"/> may be promoted into direct grants for scope-only credentials
+   /// carrying no roles, overrides, direct grants, or embedded permission mask. Defaults to <see langword="false"/> so
+   /// scopes act strictly as an attenuation ceiling unless explicitly opted in.
+   /// </summary>
+   public bool TreatTokenScopesAsGrants { get; init; }
+
    /// <summary>Gets or initializes whether compile-time permission implications should be expanded.</summary>
    public bool ExpandImplications { get; init; } = true;
 
