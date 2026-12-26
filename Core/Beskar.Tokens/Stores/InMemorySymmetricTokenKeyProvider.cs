@@ -13,6 +13,9 @@ namespace Beskar.Tokens.Stores;
 /// </summary>
 public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvider, IDisposable
 {
+   private const int MaxKeyIdLength = 128;
+   private const int MaxKeyPrefixLength = 112;
+
    private readonly Lock _gate = new();
    private readonly Dictionary<string, SymmetricKeySlot> _keys = new(StringComparer.Ordinal);
    private readonly TimeProvider _timeProvider;
@@ -43,7 +46,7 @@ public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvid
       string keyPrefix = "sym",
       TimeProvider? timeProvider = null)
    {
-      ValidateKeyIdOrPrefix(keyPrefix, nameof(keyPrefix));
+      ValidateKeyIdOrPrefix(keyPrefix, nameof(keyPrefix), MaxKeyPrefixLength);
 
       if (keyLengthBytes is < 32 or > 128)
       {
@@ -122,7 +125,7 @@ public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvid
    /// <summary>Rotates to a newly generated random key while keeping older keys available for verification/decryption.</summary>
    public string RotateRandom(int keyLengthBytes = 32, string keyPrefix = "sym", TimeSpan? lifetime = null)
    {
-      ValidateKeyIdOrPrefix(keyPrefix, nameof(keyPrefix));
+      ValidateKeyIdOrPrefix(keyPrefix, nameof(keyPrefix), MaxKeyPrefixLength);
 
       if (keyLengthBytes is < 32 or > 128)
       {
@@ -134,10 +137,11 @@ public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvid
          throw new ArgumentOutOfRangeException(nameof(lifetime), "Key lifetime must be positive.");
       }
 
+      var now = _timeProvider.GetUtcNow();
       var expiresAt = lifetime.HasValue
-         ? (lifetime.Value > DateTimeOffset.MaxValue - _timeProvider.GetUtcNow()
+         ? (lifetime.Value > DateTimeOffset.MaxValue - now
             ? DateTimeOffset.MaxValue
-            : _timeProvider.GetUtcNow().Add(lifetime.Value))
+            : now.Add(lifetime.Value))
          : (DateTimeOffset?)null;
       Span<byte> keyBuf = stackalloc byte[keyLengthBytes];
 
@@ -161,6 +165,8 @@ public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvid
                   newKeyId = string.Create(CultureInfo.InvariantCulture, $"{keyPrefix}-v{version}");
                }
                while (_keys.ContainsKey(newKeyId));
+
+               ValidateKeyIdOrPrefix(newKeyId, nameof(keyPrefix), MaxKeyIdLength);
 
                _keys[newKeyId] = new SymmetricKeySlot(cloned, expiresAt, isRevoked: false);
                stored = true;
@@ -346,13 +352,13 @@ public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvid
       }
    }
 
-   private static void ValidateKeyIdOrPrefix(string value, string paramName)
+   private static void ValidateKeyIdOrPrefix(string value, string paramName, int maxLength = MaxKeyIdLength)
    {
       ArgumentException.ThrowIfNullOrWhiteSpace(value, paramName);
 
-      if (value.Length > 128)
+      if (value.Length > maxLength)
       {
-         throw new ArgumentException("Key identifier or prefix exceeds 128 characters.", paramName);
+         throw new ArgumentException($"Key identifier or prefix exceeds {maxLength} characters.", paramName);
       }
 
       for (var i = 0; i < value.Length; i++)

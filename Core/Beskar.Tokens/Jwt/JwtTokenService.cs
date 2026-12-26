@@ -452,6 +452,7 @@ public sealed class JwtTokenService : IJwtTokenService
    public string ExportJwksJson()
    {
       var keys = _asymmetricKeyProvider?.GetPublicKeys() ?? [];
+      var now = _timeProvider.GetUtcNow();
       using var buffer = new ZeroingPooledBufferWriter(512);
 
       using (var writer = new Utf8JsonWriter(buffer))
@@ -463,7 +464,7 @@ public sealed class JwtTokenService : IJwtTokenService
          {
             var info = keys[i];
 
-            if (info.IsRevoked)
+            if (info.IsRevoked || (info.ExpiresAtUtc.HasValue && now >= info.ExpiresAtUtc.Value))
             {
                continue;
             }
@@ -1124,15 +1125,23 @@ public sealed class JwtTokenService : IJwtTokenService
          writer.WriteEndArray();
       }
 
+      var issuedAtUnix = issuedAt.ToUnixTimeSeconds();
+      var expiresAtUnix = expiresAt.ToUnixTimeSeconds();
+
+      if (request.Lifetime > TimeSpan.Zero && expiresAtUnix <= issuedAtUnix && issuedAtUnix < DateTimeOffset.MaxValue.ToUnixTimeSeconds())
+      {
+         expiresAtUnix = issuedAtUnix + 1;
+      }
+
       writer.WriteString("jti"u8, tokenId);
-      writer.WriteNumber("iat"u8, issuedAt.ToUnixTimeSeconds());
+      writer.WriteNumber("iat"u8, issuedAtUnix);
 
       if (request.NotBeforeUtc.HasValue)
       {
          writer.WriteNumber("nbf"u8, request.NotBeforeUtc.Value.ToUnixTimeSeconds());
       }
 
-      writer.WriteNumber("exp"u8, expiresAt.ToUnixTimeSeconds());
+      writer.WriteNumber("exp"u8, expiresAtUnix);
 
       if (request.AuthTimeUtc.HasValue)
       {

@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
 namespace Beskar.Tokens.Crypto;
@@ -103,10 +104,10 @@ internal static class Blake2b
       }
       finally
       {
-         h.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(h));
          CryptographicOperations.ZeroMemory(block);
-         m.Clear();
-         v.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(m));
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(v));
          CryptographicOperations.ZeroMemory(outBlock);
       }
    }

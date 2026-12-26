@@ -203,7 +203,7 @@ internal static class Argon2
       }
       finally
       {
-         finalBlock.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(finalBlock));
          CryptographicOperations.ZeroMemory(finalBlockBytes);
       }
    }
@@ -351,11 +351,11 @@ internal static class Argon2
       }
       finally
       {
-         scratchR.Clear();
-         scratchZ.Clear();
-         addressBlock.Clear();
-         inputBlock.Clear();
-         tempBlock.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(scratchR));
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(scratchZ));
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(addressBlock));
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(inputBlock));
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(tempBlock));
       }
    }
 

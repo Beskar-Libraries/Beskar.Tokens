@@ -51,26 +51,38 @@ public sealed class InMemoryPasswordPepperProvider : IPasswordPepperProvider, ID
       }
 
       var copy = keyMaterial.ToArray();
+      var stored = false;
 
-      lock (_gate)
+      try
       {
-         ObjectDisposedException.ThrowIf(_disposed, this);
-
-         if (_entries.TryGetValue(keyId, out var existing))
+         lock (_gate)
          {
-            if (existing.IsRevoked)
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            if (_entries.TryGetValue(keyId, out var existing))
             {
-               throw new InvalidOperationException($"Revoked pepper key identifier '{keyId}' cannot be reused.");
+               if (existing.IsRevoked)
+               {
+                  throw new InvalidOperationException($"Revoked pepper key identifier '{keyId}' cannot be reused.");
+               }
+
+               CryptographicOperations.ZeroMemory(existing.KeyBytes);
             }
 
-            CryptographicOperations.ZeroMemory(existing.KeyBytes);
+            _entries[keyId] = new PepperEntry(copy, IsRevoked: false);
+            stored = true;
+
+            if (makeActive || _activeKeyId is null)
+            {
+               _activeKeyId = keyId;
+            }
          }
-
-         _entries[keyId] = new PepperEntry(copy, IsRevoked: false);
-
-         if (makeActive || _activeKeyId is null)
+      }
+      finally
+      {
+         if (!stored)
          {
-            _activeKeyId = keyId;
+            CryptographicOperations.ZeroMemory(copy);
          }
       }
    }

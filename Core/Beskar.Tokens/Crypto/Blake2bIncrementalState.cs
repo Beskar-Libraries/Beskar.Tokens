@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
 namespace Beskar.Tokens.Crypto;
@@ -105,9 +106,9 @@ internal ref struct Blake2bIncrementalState
 
    public void ClearSensitiveState()
    {
-      _h.Clear();
+      CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(_h));
       CryptographicOperations.ZeroMemory(_block);
-      _m.Clear();
-      _v.Clear();
+      CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(_m));
+      CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(_v));
    }
 }

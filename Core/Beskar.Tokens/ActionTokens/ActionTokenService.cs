@@ -152,9 +152,9 @@ public sealed class ActionTokenService : IActionTokenService
             return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, "Action token signing/encryption requires at least a 32-byte key."));
          }
 
-         if (string.IsNullOrWhiteSpace(keyId) || keyId.IndexOf('.') >= 0 || ContainsInvalidHeaderChars(keyId.AsSpan()))
+         if (string.IsNullOrWhiteSpace(keyId) || keyId.Length > 128 || keyId.IndexOf('.') >= 0 || ContainsInvalidHeaderChars(keyId.AsSpan()))
          {
-            return new(TokenError.InvalidArgument("Action token KeyId cannot be empty or contain '.', whitespace, or control characters."));
+            return new(TokenError.InvalidArgument("Action token KeyId must be 1..128 characters and cannot contain '.', whitespace, or control characters."));
          }
 
          var modeChar = request.EncryptPayload ? 'e' : 's';
@@ -230,6 +230,11 @@ public sealed class ActionTokenService : IActionTokenService
                CryptographicOperations.ZeroMemory(mac);
                CryptographicOperations.ZeroMemory(macInput);
             }
+         }
+
+         if (tokenString.Length > _options.MaxTokenLength)
+         {
+            return new(TokenError.PayloadTooLarge("Issued action token exceeds configured MaxTokenLength."));
          }
 
          var payload = new ActionTokenPayload

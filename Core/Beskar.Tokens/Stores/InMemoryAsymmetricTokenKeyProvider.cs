@@ -19,19 +19,22 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 {
    private static ReadOnlySpan<byte> PasetoV3PublicHeader => "v3.public."u8;
 
-   private readonly Lock _gate = new();
+   private readonly ReaderWriterLockSlim _gate = new(LockRecursionPolicy.NoRecursion);
    private readonly Dictionary<string, AsymmetricKeyEntry> _keys = new(StringComparer.Ordinal);
    private readonly TimeProvider _timeProvider;
    private readonly IEd25519Provider _ed25519;
+   private readonly int _maxKeys;
    private bool _disposed;
 
    /// <summary>Initializes a new <see cref="InMemoryAsymmetricTokenKeyProvider"/>.</summary>
    public InMemoryAsymmetricTokenKeyProvider(
       TimeProvider? timeProvider = null,
-      IEd25519Provider? ed25519Provider = null)
+      IEd25519Provider? ed25519Provider = null,
+      int maxKeys = 4096)
    {
       _timeProvider = timeProvider ?? TimeProvider.System;
       _ed25519 = ed25519Provider ?? Ed25519Provider.Instance;
+      _maxKeys = Math.Max(16, maxKeys);
    }
 
    /// <summary>Generates a new random asymmetric key pair and optionally marks it active for its algorithm family.</summary>
@@ -213,7 +216,9 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          var now = _timeProvider.GetUtcNow();
          DateTimeOffset? expiresAt = ComputeExpiry(now, lifetime);
 
-         lock (_gate)
+         _gate.EnterWriteLock();
+
+         try
          {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -249,6 +254,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             committed = true;
             return entry.ToPublicInfo();
          }
+         finally
+         {
+            _gate.ExitWriteLock();
+         }
       }
       finally
       {
@@ -282,7 +291,9 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       DateTimeOffset? expiresAt = ComputeExpiry(now, lifetime);
       var pubCopy = publicKey32.ToArray();
 
-      lock (_gate)
+      _gate.EnterWriteLock();
+
+      try
       {
          ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -316,6 +327,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
          _keys[keyId] = entry;
          return entry.ToPublicInfo();
+      }
+      finally
+      {
+         _gate.ExitWriteLock();
       }
    }
 
@@ -545,7 +560,9 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWKS JSON is missing the 'keys' array."));
          }
 
-         lock (_gate)
+         _gate.EnterWriteLock();
+
+         try
          {
             if (_disposed)
             {
@@ -570,6 +587,47 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
                }
             }
 
+            List<string>? expiredVerificationKeys = null;
+            var survivingCount = 0;
+
+            foreach (var pair in _keys)
+            {
+               if (seenKeyIds.Contains(pair.Key))
+               {
+                  continue;
+               }
+
+               var entry = pair.Value;
+
+               if (!entry.HasPrivateKey && !entry.IsRevoked && entry.ExpiresAtUtc.HasValue && now >= entry.ExpiresAtUtc.Value)
+               {
+                  expiredVerificationKeys ??= new List<string>(4);
+                  expiredVerificationKeys.Add(pair.Key);
+               }
+               else
+               {
+                  survivingCount++;
+               }
+            }
+
+            if (survivingCount + staged.Count > _maxKeys)
+            {
+               return new(TokenError.PayloadTooLarge($"JWKS import would exceed maximum key capacity of {_maxKeys}."));
+            }
+
+            if (expiredVerificationKeys is not null)
+            {
+               for (var i = 0; i < expiredVerificationKeys.Count; i++)
+               {
+                  var expiredId = expiredVerificationKeys[i];
+
+                  if (_keys.Remove(expiredId, out var expiredEntry))
+                  {
+                     expiredEntry.Dispose();
+                  }
+               }
+            }
+
             for (var i = 0; i < staged.Count; i++)
             {
                var candidate = staged[i];
@@ -584,6 +642,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
             committed = true;
             return new(staged.Count);
+         }
+         finally
+         {
+            _gate.ExitWriteLock();
          }
       }
       catch (JsonException)
@@ -610,7 +672,9 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          return false;
       }
 
-      lock (_gate)
+      _gate.EnterWriteLock();
+
+      try
       {
          ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -621,6 +685,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
          entry.RevokeAndDispose();
          return true;
+      }
+      finally
+      {
+         _gate.ExitWriteLock();
       }
    }
 
@@ -634,7 +702,9 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
    {
       signatureLength = 0;
 
-      lock (_gate)
+      _gate.EnterReadLock();
+
+      try
       {
          if (_disposed)
          {
@@ -656,7 +726,14 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
             try
             {
-               if (!entry.Ecdsa.TrySignData(data, signatureDestination, hash, DSASignatureFormat.IeeeP1363FixedFieldConcatenation, out signatureLength))
+               bool signed;
+
+               lock (entry.CryptoGate)
+               {
+                  signed = entry.Ecdsa.TrySignData(data, signatureDestination, hash, DSASignatureFormat.IeeeP1363FixedFieldConcatenation, out signatureLength);
+               }
+
+               if (!signed)
                {
                   return new(TokenError.InvalidArgument("Signature destination buffer is too small for ECDSA signature."));
                }
@@ -677,7 +754,14 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
             try
             {
-               if (!entry.Rsa.TrySignData(data, signatureDestination, hash, padding, out signatureLength))
+               bool signed;
+
+               lock (entry.CryptoGate)
+               {
+                  signed = entry.Rsa.TrySignData(data, signatureDestination, hash, padding, out signatureLength);
+               }
+
+               if (!signed)
                {
                   return new(TokenError.InvalidArgument("Signature destination buffer is too small for RSA signature."));
                }
@@ -719,7 +803,11 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
             try
             {
-               entry.MLDsa.SignData(data, signatureDestination[..expectedLen]);
+               lock (entry.CryptoGate)
+               {
+                  entry.MLDsa.SignData(data, signatureDestination[..expectedLen]);
+               }
+
                signatureLength = expectedLen;
                return new(entry.KeyId);
             }
@@ -732,6 +820,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
          return new(TokenError.Create(TokenErrorCode.UnsupportedAlgorithm, $"Key '{entry.KeyId}' cannot sign JWT algorithm '{algorithm.ToFastString()}'."));
       }
+      finally
+      {
+         _gate.ExitReadLock();
+      }
    }
 
    /// <inheritdoc />
@@ -741,7 +833,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       ReadOnlySpan<byte> data,
       ReadOnlySpan<byte> signature)
    {
-      lock (_gate)
+      var now = _timeProvider.GetUtcNow();
+      _gate.EnterReadLock();
+
+      try
       {
          if (_disposed)
          {
@@ -762,7 +857,12 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
                return new(TokenError.Create(TokenErrorCode.KeyRevoked, $"Key '{entry.KeyId}' has been revoked."));
             }
 
-            if (!IsCompatibleWithJwt(entry.Algorithm, algorithm))
+            if (entry.ExpiresAtUtc.HasValue && now >= entry.ExpiresAtUtc.Value)
+            {
+               return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Key '{entry.KeyId}' has expired."));
+            }
+
+            if (!IsCompatibleWithJwt(entry, algorithm))
             {
                return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, $"Key '{entry.KeyId}' is not compatible with '{algorithm.ToFastString()}'."));
             }
@@ -774,7 +874,9 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
          foreach (var entry in _keys.Values)
          {
-            if (entry.IsRevoked || !IsCompatibleWithJwt(entry.Algorithm, algorithm))
+            if (entry.IsRevoked
+               || (entry.ExpiresAtUtc.HasValue && now >= entry.ExpiresAtUtc.Value)
+               || !IsCompatibleWithJwt(entry, algorithm))
             {
                continue;
             }
@@ -786,6 +888,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          }
 
          return new(TokenError.InvalidSignature());
+      }
+      finally
+      {
+         _gate.ExitReadLock();
       }
    }
 
@@ -805,7 +911,9 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          return new(TokenError.InvalidArgument("PASETO v3.public requires a 96-byte signature destination."));
       }
 
-      lock (_gate)
+      _gate.EnterReadLock();
+
+      try
       {
          if (_disposed)
          {
@@ -834,18 +942,25 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             implicitAssertion);
 
          using var paeOwner = SpanOwner<byte>.Allocate(paeLen);
-         PasetoPae.Encode(
-            paeOwner.Span,
-            entry.CompressedP384PublicKey,
-            PasetoV3PublicHeader,
-            message,
-            footer,
-            implicitAssertion);
 
          try
          {
-            if (!entry.Ecdsa.TrySignData(paeOwner.Span, signatureDestination[..96], HashAlgorithmName.SHA384, DSASignatureFormat.IeeeP1363FixedFieldConcatenation, out signatureLength)
-               || signatureLength != 96)
+            PasetoPae.Encode(
+               paeOwner.Span,
+               entry.CompressedP384PublicKey,
+               PasetoV3PublicHeader,
+               message,
+               footer,
+               implicitAssertion);
+
+            bool signed;
+
+            lock (entry.CryptoGate)
+            {
+               signed = entry.Ecdsa.TrySignData(paeOwner.Span, signatureDestination[..96], HashAlgorithmName.SHA384, DSASignatureFormat.IeeeP1363FixedFieldConcatenation, out signatureLength);
+            }
+
+            if (!signed || signatureLength != 96)
             {
                signatureLength = 0;
                return new(TokenError.Create(TokenErrorCode.InvalidSignature, "Failed to compute PASETO v3.public signature."));
@@ -856,8 +971,16 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             signatureLength = 0;
             return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, $"Key '{entry.KeyId}' does not contain a usable P-384 private key."));
          }
+         finally
+         {
+            CryptographicOperations.ZeroMemory(paeOwner.Span);
+         }
 
          return new(entry.KeyId);
+      }
+      finally
+      {
+         _gate.ExitReadLock();
       }
    }
 
@@ -874,7 +997,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          return new(TokenError.InvalidSignature("PASETO v3.public signature must be 96 bytes."));
       }
 
-      lock (_gate)
+      var now = _timeProvider.GetUtcNow();
+      _gate.EnterReadLock();
+
+      try
       {
          if (_disposed)
          {
@@ -895,6 +1021,11 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
                return new(TokenError.Create(TokenErrorCode.KeyRevoked, $"Key '{entry.KeyId}' has been revoked."));
             }
 
+            if (entry.ExpiresAtUtc.HasValue && now >= entry.ExpiresAtUtc.Value)
+            {
+               return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Key '{entry.KeyId}' has expired."));
+            }
+
             if (entry.Ecdsa is null || entry.CompressedP384PublicKey is null)
             {
                return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, $"Key '{entry.KeyId}' is not an ECDSA P-384 key."));
@@ -907,7 +1038,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
          foreach (var entry in _keys.Values)
          {
-            if (entry.IsRevoked || entry.Ecdsa is null || entry.CompressedP384PublicKey is null)
+            if (entry.IsRevoked
+               || (entry.ExpiresAtUtc.HasValue && now >= entry.ExpiresAtUtc.Value)
+               || entry.Ecdsa is null
+               || entry.CompressedP384PublicKey is null)
             {
                continue;
             }
@@ -919,6 +1053,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          }
 
          return new(TokenError.InvalidSignature());
+      }
+      finally
+      {
+         _gate.ExitReadLock();
       }
    }
 
@@ -936,7 +1074,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          return new(TokenError.InvalidArgument("PASETO v4.public requires a 64-byte signature destination."));
       }
 
-      lock (_gate)
+      var now = _timeProvider.GetUtcNow();
+      _gate.EnterReadLock();
+
+      try
       {
          if (_disposed)
          {
@@ -974,7 +1115,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             return new(TokenError.Create(TokenErrorCode.KeyRevoked, $"Key '{selected.KeyId}' has been revoked."));
          }
 
-         if (selected.ExpiresAtUtc.HasValue && _timeProvider.GetUtcNow() >= selected.ExpiresAtUtc.Value)
+         if (selected.ExpiresAtUtc.HasValue && now >= selected.ExpiresAtUtc.Value)
          {
             return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Key '{selected.KeyId}' has expired."));
          }
@@ -987,6 +1128,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          _ed25519.Sign(selected.Ed25519Seed, selected.PublicKeyBytes, preAuthData, signatureDestination[..64]);
          signatureLength = 64;
          return new(selected.KeyId);
+      }
+      finally
+      {
+         _gate.ExitReadLock();
       }
    }
 
@@ -1001,7 +1146,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          return new(TokenError.InvalidSignature("PASETO v4.public signature must be 64 bytes."));
       }
 
-      lock (_gate)
+      var now = _timeProvider.GetUtcNow();
+      _gate.EnterReadLock();
+
+      try
       {
          if (_disposed)
          {
@@ -1022,6 +1170,11 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
                return new(TokenError.Create(TokenErrorCode.KeyRevoked, $"Key '{entry.KeyId}' has been revoked."));
             }
 
+            if (entry.ExpiresAtUtc.HasValue && now >= entry.ExpiresAtUtc.Value)
+            {
+               return new(TokenError.Create(TokenErrorCode.KeyExpired, $"Key '{entry.KeyId}' has expired."));
+            }
+
             if (entry.Algorithm != AsymmetricKeyAlgorithm.Ed25519)
             {
                return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, $"Key '{entry.KeyId}' is not an Ed25519 key."));
@@ -1034,7 +1187,9 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
          foreach (var entry in _keys.Values)
          {
-            if (entry.IsRevoked || entry.Algorithm != AsymmetricKeyAlgorithm.Ed25519)
+            if (entry.IsRevoked
+               || (entry.ExpiresAtUtc.HasValue && now >= entry.ExpiresAtUtc.Value)
+               || entry.Algorithm != AsymmetricKeyAlgorithm.Ed25519)
             {
                continue;
             }
@@ -1047,12 +1202,19 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
          return new(TokenError.InvalidSignature());
       }
+      finally
+      {
+         _gate.ExitReadLock();
+      }
    }
 
    /// <inheritdoc />
    public IReadOnlyList<AsymmetricPublicKeyInfo> GetPublicKeys()
    {
-      lock (_gate)
+      var now = _timeProvider.GetUtcNow();
+      _gate.EnterReadLock();
+
+      try
       {
          if (_disposed)
          {
@@ -1063,7 +1225,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
          foreach (var entry in _keys.Values)
          {
-            if (!entry.IsRevoked)
+            if (!entry.IsRevoked && (!entry.ExpiresAtUtc.HasValue || now < entry.ExpiresAtUtc.Value))
             {
                list.Add(entry.ToPublicInfo());
             }
@@ -1071,12 +1233,18 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
          return list;
       }
+      finally
+      {
+         _gate.ExitReadLock();
+      }
    }
 
    /// <inheritdoc />
    public void Dispose()
    {
-      lock (_gate)
+      _gate.EnterWriteLock();
+
+      try
       {
          if (_disposed)
          {
@@ -1087,10 +1255,21 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
          foreach (var entry in _keys.Values)
          {
-            entry.Dispose();
+            try
+            {
+               entry.Dispose();
+            }
+            catch
+            {
+               // ignored
+            }
          }
 
          _keys.Clear();
+      }
+      finally
+      {
+         _gate.ExitWriteLock();
       }
    }
 
@@ -1160,7 +1339,9 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          ? ExportCompressedP384PublicKey(ecdsa)
          : null;
 
-      lock (_gate)
+      _gate.EnterWriteLock();
+
+      try
       {
          ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -1203,6 +1384,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          _keys[keyId] = entry;
          return entry.ToPublicInfo();
       }
+      finally
+      {
+         _gate.ExitWriteLock();
+      }
    }
 
    private AsymmetricPublicKeyInfo AddRsaCore(
@@ -1216,7 +1401,9 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
    {
       var spki = rsa.ExportSubjectPublicKeyInfo();
 
-      lock (_gate)
+      _gate.EnterWriteLock();
+
+      try
       {
          ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -1259,6 +1446,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          _keys[keyId] = entry;
          return entry.ToPublicInfo();
       }
+      finally
+      {
+         _gate.ExitWriteLock();
+      }
    }
 
    private static void ValidateOptionalLifetime(TimeSpan? lifetime)
@@ -1283,16 +1474,29 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
    private static bool HasPrivatePemHeader(ReadOnlySpan<char> pem)
    {
-      if (!PemEncoding.TryFind(pem, out var fields))
+      var remaining = pem;
+
+      while (PemEncoding.TryFind(remaining, out var fields))
       {
-         return false;
+         var label = remaining[fields.Label];
+
+         if (label.SequenceEqual("PRIVATE KEY")
+            || label.SequenceEqual("EC PRIVATE KEY")
+            || label.SequenceEqual("RSA PRIVATE KEY")
+            || label.SequenceEqual("ENCRYPTED PRIVATE KEY"))
+         {
+            return true;
+         }
+
+         if (label.SequenceEqual("PUBLIC KEY") || label.SequenceEqual("RSA PUBLIC KEY"))
+         {
+            return false;
+         }
+
+         remaining = remaining[fields.Location.End..];
       }
 
-      var label = pem[fields.Label];
-      return label.SequenceEqual("PRIVATE KEY")
-         || label.SequenceEqual("EC PRIVATE KEY")
-         || label.SequenceEqual("RSA PRIVATE KEY")
-         || label.SequenceEqual("ENCRYPTED PRIVATE KEY");
+      return false;
    }
 
    private static void ValidateKeyId(string keyId)
@@ -1422,20 +1626,33 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             return false;
          }
 
-         return entry.Ecdsa.VerifyData(data, signature, GetHashAlgorithm(algorithm), DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+         lock (entry.CryptoGate)
+         {
+            return entry.Ecdsa.VerifyData(data, signature, GetHashAlgorithm(algorithm), DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+         }
       }
 
       if (entry.Rsa is not null)
       {
          var padding = IsRsaPss(algorithm) ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1;
-         return entry.Rsa.VerifyData(data, signature, GetHashAlgorithm(algorithm), padding);
+
+         lock (entry.CryptoGate)
+         {
+            return entry.Rsa.VerifyData(data, signature, GetHashAlgorithm(algorithm), padding);
+         }
       }
 
       if (entry.MLDsa is not null && IsMLDsaJwtAlgorithm(algorithm))
       {
-         return MLDsa.IsSupported
-            && signature.Length == entry.MLDsa.Algorithm.SignatureSizeInBytes
-            && entry.MLDsa.VerifyData(data, signature);
+         if (!MLDsa.IsSupported || signature.Length != entry.MLDsa.Algorithm.SignatureSizeInBytes)
+         {
+            return false;
+         }
+
+         lock (entry.CryptoGate)
+         {
+            return entry.MLDsa.VerifyData(data, signature);
+         }
       }
 
       return false;
@@ -1456,15 +1673,26 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          implicitAssertion);
 
       using var paeOwner = SpanOwner<byte>.Allocate(paeLen);
-      PasetoPae.Encode(
-         paeOwner.Span,
-         entry.CompressedP384PublicKey!,
-         PasetoV3PublicHeader,
-         message,
-         footer,
-         implicitAssertion);
 
-      return entry.Ecdsa!.VerifyData(paeOwner.Span, signature, HashAlgorithmName.SHA384, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+      try
+      {
+         PasetoPae.Encode(
+            paeOwner.Span,
+            entry.CompressedP384PublicKey!,
+            PasetoV3PublicHeader,
+            message,
+            footer,
+            implicitAssertion);
+
+         lock (entry.CryptoGate)
+         {
+            return entry.Ecdsa!.VerifyData(paeOwner.Span, signature, HashAlgorithmName.SHA384, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+         }
+      }
+      finally
+      {
+         CryptographicOperations.ZeroMemory(paeOwner.Span);
+      }
    }
 
    internal static byte[] ExportCompressedP384PublicKey(ECDsa ecdsa)
@@ -1485,6 +1713,16 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
       x.CopyTo(compressed, 1 + offset);
       return compressed;
+   }
+
+   private static bool IsCompatibleWithJwt(AsymmetricKeyEntry entry, JwtAlgorithm jwtAlgorithm)
+   {
+      if (entry.PinnedJwtAlgorithm.HasValue && entry.PinnedJwtAlgorithm.Value != jwtAlgorithm)
+      {
+         return false;
+      }
+
+      return IsCompatibleWithJwt(entry.Algorithm, jwtAlgorithm);
    }
 
    private static bool IsCompatibleWithJwt(AsymmetricKeyAlgorithm keyAlgorithm, JwtAlgorithm jwtAlgorithm)
@@ -1582,7 +1820,9 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
    {
       var publicKey = mldsa.ExportMLDsaPublicKey();
 
-      lock (_gate)
+      _gate.EnterWriteLock();
+
+      try
       {
          ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -1626,6 +1866,10 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          _keys[keyId] = entry;
          return entry.ToPublicInfo();
       }
+      finally
+      {
+         _gate.ExitWriteLock();
+      }
    }
 
    private static Result<AsymmetricKeyEntry?, TokenError> ParseSingleJwkObject(
@@ -1643,6 +1887,8 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       string? y = null;
       string? n = null;
       string? e = null;
+      var hasUse = false;
+      var hasAlg = false;
       var hasKeyOps = false;
       var hasVerifyOp = false;
 
@@ -1668,6 +1914,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
                   return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWK 'use' must be a string."));
                }
 
+               hasUse = true;
                use = reader.GetString();
                break;
 
@@ -1709,6 +1956,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
                   return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWK 'alg' must be a string."));
                }
 
+               hasAlg = true;
                alg = reader.GetString();
                break;
 
@@ -1772,12 +2020,30 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          }
       }
 
-      if (!string.IsNullOrEmpty(use) && !string.Equals(use, "sig", StringComparison.Ordinal))
+      if (hasUse)
+      {
+         if (string.IsNullOrEmpty(use))
+         {
+            return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWK 'use' must not be empty."));
+         }
+
+         if (!string.Equals(use, "sig", StringComparison.Ordinal))
+         {
+            return new((AsymmetricKeyEntry?)null);
+         }
+      }
+
+      if (hasAlg && string.IsNullOrWhiteSpace(alg))
+      {
+         return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWK 'alg' must not be empty."));
+      }
+
+      if (hasKeyOps && !hasVerifyOp)
       {
          return new((AsymmetricKeyEntry?)null);
       }
 
-      if (hasKeyOps && !hasVerifyOp)
+      if (alg is not null && IsJweKeyManagementAlgorithm(alg))
       {
          return new((AsymmetricKeyEntry?)null);
       }
@@ -1865,6 +2131,11 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             return new((AsymmetricKeyEntry?)null);
          }
 
+         if (alg is not null && !string.Equals(alg, "EdDSA", StringComparison.Ordinal))
+         {
+            return new(TokenError.Create(TokenErrorCode.InvalidPayload, $"JWK OKP Ed25519 'alg' value '{alg}' is not compatible with EdDSA."));
+         }
+
          var pubBytes = new byte[32];
 
          if (!StrictBase64Url.TryGetExactDecodedLength(x.Length, out var xLen)
@@ -1892,22 +2163,28 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             ecdsa: null,
             rsa: null,
             ed25519Seed: null,
-            compressedP384PublicKey: null));
+            compressedP384PublicKey: null,
+            pinnedJwtAlgorithm: alg is not null ? JwtAlgorithm.EdDSA : null));
       }
 
       if (string.Equals(kty, "EC", StringComparison.Ordinal))
       {
-         var (ecAlg, curve, coordLen) = crv switch
+         var (ecAlg, curve, coordLen, expectedEcJwtAlg, expectedEcAlgName) = crv switch
          {
-            "P-256" => (AsymmetricKeyAlgorithm.EcdsaP256, ECCurve.NamedCurves.nistP256, 32),
-            "P-384" => (AsymmetricKeyAlgorithm.EcdsaP384, ECCurve.NamedCurves.nistP384, 48),
-            "P-521" => (AsymmetricKeyAlgorithm.EcdsaP521, ECCurve.NamedCurves.nistP521, 66),
-            _ => (default(AsymmetricKeyAlgorithm), default(ECCurve), 0)
+            "P-256" => (AsymmetricKeyAlgorithm.EcdsaP256, ECCurve.NamedCurves.nistP256, 32, JwtAlgorithm.ES256, "ES256"),
+            "P-384" => (AsymmetricKeyAlgorithm.EcdsaP384, ECCurve.NamedCurves.nistP384, 48, JwtAlgorithm.ES384, "ES384"),
+            "P-521" => (AsymmetricKeyAlgorithm.EcdsaP521, ECCurve.NamedCurves.nistP521, 66, JwtAlgorithm.ES512, "ES512"),
+            _ => (default(AsymmetricKeyAlgorithm), default(ECCurve), 0, default(JwtAlgorithm), string.Empty)
          };
 
          if (coordLen == 0)
          {
             return new((AsymmetricKeyEntry?)null);
+         }
+
+         if (alg is not null && !string.Equals(alg, expectedEcAlgName, StringComparison.Ordinal))
+         {
+            return new(TokenError.Create(TokenErrorCode.InvalidPayload, $"JWK EC '{crv}' 'alg' value '{alg}' does not match '{expectedEcAlgName}'."));
          }
 
          if (string.IsNullOrEmpty(x) || string.IsNullOrEmpty(y)
@@ -1953,7 +2230,8 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
                ecdsa,
                rsa: null,
                ed25519Seed: null,
-               compressedP384);
+               compressedP384,
+               pinnedJwtAlgorithm: alg is not null ? expectedEcJwtAlg : null);
             transferred = true;
             return new(entry);
          }
@@ -1972,6 +2250,18 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
       if (string.Equals(kty, "RSA", StringComparison.Ordinal))
       {
+         JwtAlgorithm? pinnedRsaAlg = null;
+
+         if (alg is not null)
+         {
+            if (!TryMapRsaJwkAlgorithm(alg, out var parsedRsaAlg))
+            {
+               return new(TokenError.Create(TokenErrorCode.InvalidPayload, $"JWK RSA 'alg' value '{alg}' is not a supported RSA signature algorithm."));
+            }
+
+            pinnedRsaAlg = parsedRsaAlg;
+         }
+
          if (string.IsNullOrEmpty(n) || string.IsNullOrEmpty(e)
             || !StrictBase64Url.TryGetExactDecodedLength(n.Length, out var nLen) || nLen is < 256 or > 1024
             || !StrictBase64Url.TryGetExactDecodedLength(e.Length, out var eLen) || eLen is < 1 or > 8)
@@ -2024,7 +2314,8 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
                ecdsa: null,
                rsa,
                ed25519Seed: null,
-               compressedP384PublicKey: null);
+               compressedP384PublicKey: null,
+               pinnedJwtAlgorithm: pinnedRsaAlg);
             transferred = true;
             return new(entry);
          }
@@ -2042,6 +2333,51 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
 
       return new((AsymmetricKeyEntry?)null);
+   }
+
+   private static bool IsJweKeyManagementAlgorithm(string alg)
+      => alg.StartsWith("RSA-OAEP", StringComparison.Ordinal)
+         || string.Equals(alg, "RSA1_5", StringComparison.Ordinal)
+         || alg.StartsWith("ECDH-ES", StringComparison.Ordinal)
+         || alg.StartsWith("PBES2-", StringComparison.Ordinal)
+         || string.Equals(alg, "dir", StringComparison.Ordinal)
+         || ((alg.StartsWith("A128", StringComparison.Ordinal)
+            || alg.StartsWith("A192", StringComparison.Ordinal)
+            || alg.StartsWith("A256", StringComparison.Ordinal))
+            && (alg.EndsWith("KW", StringComparison.Ordinal) || alg.EndsWith("GCMKW", StringComparison.Ordinal)));
+
+   private static bool TryMapRsaJwkAlgorithm(string alg, out JwtAlgorithm jwtAlgorithm)
+   {
+      switch (alg)
+      {
+         case "RS256":
+            jwtAlgorithm = JwtAlgorithm.RS256;
+            return true;
+
+         case "RS384":
+            jwtAlgorithm = JwtAlgorithm.RS384;
+            return true;
+
+         case "RS512":
+            jwtAlgorithm = JwtAlgorithm.RS512;
+            return true;
+
+         case "PS256":
+            jwtAlgorithm = JwtAlgorithm.PS256;
+            return true;
+
+         case "PS384":
+            jwtAlgorithm = JwtAlgorithm.PS384;
+            return true;
+
+         case "PS512":
+            jwtAlgorithm = JwtAlgorithm.PS512;
+            return true;
+
+         default:
+            jwtAlgorithm = default;
+            return false;
+      }
    }
 
    private static bool IsValidRsaPublicExponent(ReadOnlySpan<byte> exponentBigEndian)
@@ -2078,11 +2414,16 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       RSA? rsa,
       byte[]? ed25519Seed,
       byte[]? compressedP384PublicKey,
-      MLDsa? mldsa = null) : IDisposable
+      MLDsa? mldsa = null,
+      JwtAlgorithm? pinnedJwtAlgorithm = null) : IDisposable
    {
       public string KeyId { get; } = keyId;
 
       public AsymmetricKeyAlgorithm Algorithm { get; } = algorithm;
+
+      public JwtAlgorithm? PinnedJwtAlgorithm { get; } = pinnedJwtAlgorithm;
+
+      public Lock CryptoGate { get; } = new();
 
       public bool IsActive { get; set; } = isActive;
 
@@ -2118,19 +2459,34 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
       public void Dispose()
       {
-         Ecdsa?.Dispose();
-         Ecdsa = null;
-
-         Rsa?.Dispose();
-         Rsa = null;
-
-         MLDsa?.Dispose();
-         MLDsa = null;
-
-         if (Ed25519Seed is not null)
+         try
          {
-            CryptographicOperations.ZeroMemory(Ed25519Seed);
-            Ed25519Seed = null;
+            try
+            {
+               Ecdsa?.Dispose();
+               Ecdsa = null;
+            }
+            finally
+            {
+               try
+               {
+                  Rsa?.Dispose();
+                  Rsa = null;
+               }
+               finally
+               {
+                  MLDsa?.Dispose();
+                  MLDsa = null;
+               }
+            }
+         }
+         finally
+         {
+            if (Ed25519Seed is not null)
+            {
+               CryptographicOperations.ZeroMemory(Ed25519Seed);
+               Ed25519Seed = null;
+            }
          }
       }
    }

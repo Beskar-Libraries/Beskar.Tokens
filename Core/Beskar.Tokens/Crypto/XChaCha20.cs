@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
 namespace Beskar.Tokens.Crypto;
@@ -56,7 +57,7 @@ internal static class XChaCha20
       }
       finally
       {
-         state.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(state));
       }
    }
 
@@ -150,8 +151,8 @@ internal static class XChaCha20
       finally
       {
          CryptographicOperations.ZeroMemory(subkey);
-         initial.Clear();
-         working.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(initial));
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(working));
          CryptographicOperations.ZeroMemory(keystream);
       }
    }

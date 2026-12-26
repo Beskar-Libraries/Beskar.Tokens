@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Beskar.Tokens.Contracts.Interfaces;
 
@@ -257,7 +258,7 @@ public sealed class Ed25519Provider : IEd25519Provider
             addCarry = sum >> 64;
          }
 
-         for (var i = 4; i < 9 && addCarry != 0; i++)
+         for (var i = 4; i < 9; i++)
          {
             var sum = (UInt128)product[i] + addCarry;
             product[i] = (ulong)sum;
@@ -268,9 +269,9 @@ public sealed class Ed25519Provider : IEd25519Provider
       }
       finally
       {
-         kLimbs.Clear();
-         aLimbs.Clear();
-         product.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(kLimbs));
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(aLimbs));
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(product));
       }
    }
 
@@ -290,7 +291,7 @@ public sealed class Ed25519Provider : IEd25519Provider
       }
       finally
       {
-         limbs.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(limbs));
       }
    }
 
@@ -342,8 +343,8 @@ public sealed class Ed25519Provider : IEd25519Provider
       }
       finally
       {
-         shifted.Clear();
-         diff.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(shifted));
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(diff));
       }
    }
 
