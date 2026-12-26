@@ -62,9 +62,12 @@ public sealed record PasswordHasherOptions
 
    /// <summary>
    /// Gets or sets whether legacy <c>$pbkdf2-sha512$</c> and <c>$pbkdf2-sha256$</c> PHC hashes can be verified
-   /// (always returning <c>SuccessRehashNeeded</c>) to support transparent migration to Argon2id. Defaults to <see langword="true"/>.
+   /// (always returning <c>SuccessRehashNeeded</c>) to support explicit migrations to Argon2id. Defaults to <see langword="false"/>.
    /// </summary>
-   public bool AllowLegacyPbkdf2Verification { get; init; } = true;
+   public bool AllowLegacyPbkdf2Verification { get; init; }
+
+   /// <summary>Gets or sets the minimum legacy PBKDF2 iteration count accepted when legacy PBKDF2 verification is enabled. Defaults to 10,000.</summary>
+   public int MinAllowedPbkdf2Iterations { get; init; } = 10_000;
 
    /// <summary>Gets or sets the maximum Argon2 memory cost in KiB accepted during verification to prevent memory-exhaustion DoS. Defaults to 262,144 KiB (256 MiB).</summary>
    public int MaxAllowedMemorySizeKiB { get; init; } = 262_144;

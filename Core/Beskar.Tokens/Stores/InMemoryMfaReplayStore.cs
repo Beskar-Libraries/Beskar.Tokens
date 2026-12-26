@@ -94,6 +94,11 @@ public sealed class InMemoryMfaReplayStore : IMfaReplayStore
             if (_states.Count >= _maxSubjects)
             {
                EvictUnderLock(nowTicks);
+
+               if (_failClosedOnActiveEviction && nowTicks < _activeEvictionWatermarkTicks)
+               {
+                  return false;
+               }
             }
 
             state = new MfaSubjectState(lastTimeStep: long.MinValue);
@@ -130,11 +135,21 @@ public sealed class InMemoryMfaReplayStore : IMfaReplayStore
 
       lock (_gate)
       {
+         if (_failClosedOnActiveEviction && nowTicks < _activeEvictionWatermarkTicks)
+         {
+            return true;
+         }
+
          if (!_states.TryGetValue(subjectKey, out var state))
          {
             if (_states.Count >= _maxSubjects)
             {
                EvictUnderLock(nowTicks);
+
+               if (_failClosedOnActiveEviction && nowTicks < _activeEvictionWatermarkTicks)
+               {
+                  return true;
+               }
             }
 
             state = new MfaSubjectState(lastTimeStep: long.MinValue);
@@ -155,12 +170,11 @@ public sealed class InMemoryMfaReplayStore : IMfaReplayStore
             : nowUtc.Add(retentionDuration).UtcTicks;
          state.ExpiresAtTicks = Math.Max(state.ExpiresAtTicks, expiry);
 
-         if (maxFailedAttempts > 0 && state.FailedAttempts >= maxFailedAttempts)
+         if (maxFailedAttempts > 0 && lockoutDuration > TimeSpan.Zero && state.FailedAttempts >= maxFailedAttempts)
          {
-            var effectiveLockout = lockoutDuration > TimeSpan.Zero ? lockoutDuration : TimeSpan.Zero;
-            state.LockoutUntilTicks = effectiveLockout > DateTimeOffset.MaxValue - nowUtc
+            state.LockoutUntilTicks = lockoutDuration > DateTimeOffset.MaxValue - nowUtc
                ? DateTimeOffset.MaxValue.UtcTicks
-               : nowUtc.Add(effectiveLockout).UtcTicks;
+               : nowUtc.Add(lockoutDuration).UtcTicks;
             return true;
          }
 
@@ -185,6 +199,38 @@ public sealed class InMemoryMfaReplayStore : IMfaReplayStore
             state.FailedAttempts = 0;
             state.LockoutUntilTicks = 0;
          }
+      }
+   }
+
+   /// <inheritdoc />
+   public bool TryResetFailuresIfNotLockedOut(string subjectKey, DateTimeOffset nowUtc)
+   {
+      if (string.IsNullOrWhiteSpace(subjectKey))
+      {
+         return true;
+      }
+
+      var nowTicks = nowUtc.UtcTicks;
+
+      lock (_gate)
+      {
+         if (_failClosedOnActiveEviction && nowTicks < _activeEvictionWatermarkTicks)
+         {
+            return false;
+         }
+
+         if (_states.TryGetValue(subjectKey, out var state))
+         {
+            if (state.LockoutUntilTicks > nowTicks)
+            {
+               return false;
+            }
+
+            state.FailedAttempts = 0;
+            state.LockoutUntilTicks = 0;
+         }
+
+         return true;
       }
    }
 

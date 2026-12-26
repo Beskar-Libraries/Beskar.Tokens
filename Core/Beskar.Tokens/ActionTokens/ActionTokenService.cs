@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -168,7 +169,7 @@ public sealed class ActionTokenService : IActionTokenService
 
          if (hasBinding)
          {
-            ComputeBindingHash(masterKeyBuf[..masterKeyLen], request.BindingContext!, bindingHash);
+            ComputeBindingHash(masterKeyBuf[..masterKeyLen], headerUtf8, tokenId, request.BindingContext!, bindingHash);
          }
 
          using var payloadBuffer = new ZeroingPooledBufferWriter(256);
@@ -383,7 +384,7 @@ public sealed class ActionTokenService : IActionTokenService
                      return new(err);
                   }
 
-                  return ValidatePayloadAndConsume(plain, masterKeyBuf[..masterKeyLen], isEncrypted: true, keyId, request, now);
+                  return ValidatePayloadAndConsume(plain, masterKeyBuf[..masterKeyLen], headerUtf8, isEncrypted: true, keyId, request, now);
                }
                finally
                {
@@ -435,7 +436,7 @@ public sealed class ActionTokenService : IActionTokenService
                   CryptographicOperations.ZeroMemory(macInput);
                }
 
-               return ValidatePayloadAndConsume(bodyBytes, masterKeyBuf[..masterKeyLen], isEncrypted: false, keyId, request, now);
+               return ValidatePayloadAndConsume(bodyBytes, masterKeyBuf[..masterKeyLen], headerUtf8, isEncrypted: false, keyId, request, now);
             }
             finally
             {
@@ -463,13 +464,29 @@ public sealed class ActionTokenService : IActionTokenService
          return;
       }
 
-      _revocationProvider?.Revoke(tokenId, expiresAtUtc);
+      if (_revocationProvider is null)
+      {
+         EmitAudit(
+            _timeProvider.GetUtcNow(),
+            TokenAuditAction.TokenRevoked,
+            null,
+            null,
+            tokenId,
+            null,
+            succeeded: false,
+            TokenErrorCode.InvalidArgument,
+            "No ITokenRevocationProvider is configured.");
+         throw new InvalidOperationException("Cannot revoke action tokens because no ITokenRevocationProvider is configured.");
+      }
+
+      _revocationProvider.Revoke(tokenId, expiresAtUtc);
       EmitAudit(_timeProvider.GetUtcNow(), TokenAuditAction.TokenRevoked, null, null, tokenId, null, succeeded: true);
    }
 
    private Result<ActionTokenPayload, TokenError> ValidatePayloadAndConsume(
       ReadOnlySpan<byte> payloadUtf8,
       ReadOnlySpan<byte> masterKey,
+      ReadOnlySpan<byte> headerUtf8,
       bool isEncrypted,
       string keyId,
       ActionTokenVerificationRequest request,
@@ -665,7 +682,7 @@ public sealed class ActionTokenService : IActionTokenService
                return new(err);
             }
 
-            ComputeBindingHash(masterKey, request.BindingContext, expectedBytes);
+            ComputeBindingHash(masterKey, headerUtf8, tokenId, request.BindingContext, expectedBytes);
 
             if (!CryptographicOperations.FixedTimeEquals(embeddedBytes, expectedBytes))
             {
@@ -885,20 +902,37 @@ public sealed class ActionTokenService : IActionTokenService
       HKDF.DeriveKey(HashAlgorithmName.SHA256, masterKey, destination32, salt: default, info: info);
    }
 
-   private static void ComputeBindingHash(ReadOnlySpan<byte> masterKey, string bindingContext, Span<byte> destination32)
+   private static void ComputeBindingHash(
+      ReadOnlySpan<byte> masterKey,
+      ReadOnlySpan<byte> headerUtf8,
+      string tokenId,
+      string bindingContext,
+      Span<byte> destination32)
    {
+      Span<byte> bindingKey = stackalloc byte[32];
+      var tidByteLen = Encoding.UTF8.GetByteCount(tokenId);
       var ctxByteLen = Encoding.UTF8.GetByteCount(bindingContext);
-      using var bufOwner = SpanOwner<byte>.Allocate(11 + ctxByteLen);
+      using var bufOwner = SpanOwner<byte>.Allocate(11 + 4 + tidByteLen + 4 + ctxByteLen);
       var buf = bufOwner.Span;
 
       try
       {
-         "bsk-bnd-v1:"u8.CopyTo(buf);
-         var written = Encoding.UTF8.GetBytes(bindingContext, buf[11..]);
-         HMACSHA256.HashData(masterKey, buf[..(11 + written)], destination32);
+         DeriveSubkey(masterKey, "bsk-action-bnd-v1"u8, headerUtf8, bindingKey);
+         "bsk-bnd-v2:"u8.CopyTo(buf);
+         var offset = 11;
+         BinaryPrimitives.WriteInt32BigEndian(buf.Slice(offset, 4), tidByteLen);
+         offset += 4;
+         var tidWritten = Encoding.UTF8.GetBytes(tokenId, buf.Slice(offset, tidByteLen));
+         offset += tidWritten;
+         BinaryPrimitives.WriteInt32BigEndian(buf.Slice(offset, 4), ctxByteLen);
+         offset += 4;
+         var ctxWritten = Encoding.UTF8.GetBytes(bindingContext, buf.Slice(offset, ctxByteLen));
+         offset += ctxWritten;
+         HMACSHA256.HashData(bindingKey, buf[..offset], destination32);
       }
       finally
       {
+         CryptographicOperations.ZeroMemory(bindingKey);
          CryptographicOperations.ZeroMemory(buf);
       }
    }

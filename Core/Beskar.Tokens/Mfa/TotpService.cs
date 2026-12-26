@@ -39,6 +39,13 @@ public sealed class TotpService : ITotpService
       _auditSink = auditSink ?? NullTokenAuditSink.Instance;
       _timeProvider = timeProvider ?? TimeProvider.System;
       _defaultOptions = defaultOptions ?? new TotpOptions();
+
+      var validation = ValidateOptions(_defaultOptions);
+
+      if (validation.Failed)
+      {
+         throw new ArgumentException(validation.Error.Message, nameof(defaultOptions));
+      }
    }
 
    /// <inheritdoc />
@@ -199,6 +206,7 @@ public sealed class TotpService : ITotpService
 
       if (!TryNormalizeDigits(code, opts.Digits, normalizedChars))
       {
+         normalizedChars.Clear();
          var lockedOut = RecordFailureIfConfigured(subjectKey, opts, now);
          var err = lockedOut
             ? TokenError.Create(TokenErrorCode.LockedOut, "MFA verification locked out after exceeding maximum failed attempts.")
@@ -297,7 +305,12 @@ public sealed class TotpService : ITotpService
          }
          else if (!string.IsNullOrWhiteSpace(subjectKey) && _replayStore is not null)
          {
-            _replayStore.ResetFailures(subjectKey);
+            if (!_replayStore.TryResetFailuresIfNotLockedOut(subjectKey, now))
+            {
+               var lockErr = TokenError.Create(TokenErrorCode.LockedOut, "MFA verification is temporarily locked out due to repeated failures.");
+               EmitAudit(now, TokenAuditAction.TotpLockedOut, TokenFormat.Totp, subjectKey, succeeded: false, lockErr.Code, lockErr.Message);
+               return new(lockErr);
+            }
          }
 
          EmitAudit(now, TokenAuditAction.TotpVerified, TokenFormat.Totp, subjectKey, succeeded: true);
@@ -319,20 +332,18 @@ public sealed class TotpService : ITotpService
       string? subjectKey = null,
       TotpOptions? options = null)
    {
-      var maxLen = Base32Codec.GetMaxDecodedLength(secretBase32.Length);
-
-      if (maxLen is <= 0 or > 128)
+      if (secretBase32.IsEmpty || secretBase32.Length > 512)
       {
          return new(TokenError.InvalidArgument("Base32 TOTP secret is empty or oversized."));
       }
 
-      Span<byte> decoded = stackalloc byte[maxLen];
+      Span<byte> decoded = stackalloc byte[128];
 
       try
       {
          if (!Base32Codec.TryDecode(secretBase32, decoded, out var bytesWritten) || bytesWritten == 0)
          {
-            return new(TokenError.InvalidArgument("Base32 TOTP secret is malformed."));
+            return new(TokenError.InvalidArgument("Base32 TOTP secret is malformed or exceeds 128 bytes."));
          }
 
          return VerifyTotp(decoded[..bytesWritten], code, subjectKey, options);
@@ -385,6 +396,7 @@ public sealed class TotpService : ITotpService
 
       if (!TryNormalizeDigits(code, opts.Digits, normalizedChars))
       {
+         normalizedChars.Clear();
          var lockedOut = RecordFailureIfConfigured(subjectKey, opts, now);
          var err = lockedOut
             ? TokenError.Create(TokenErrorCode.LockedOut, "MFA verification locked out after exceeding maximum failed attempts.")
@@ -456,7 +468,12 @@ public sealed class TotpService : ITotpService
 
          if (!string.IsNullOrWhiteSpace(subjectKey) && _replayStore is not null)
          {
-            _replayStore.ResetFailures(subjectKey);
+            if (!_replayStore.TryResetFailuresIfNotLockedOut(subjectKey, now))
+            {
+               var lockErr = TokenError.Create(TokenErrorCode.LockedOut, "MFA verification is temporarily locked out due to repeated failures.");
+               EmitAudit(now, TokenAuditAction.TotpLockedOut, TokenFormat.Hotp, subjectKey, succeeded: false, lockErr.Code, lockErr.Message);
+               return new(lockErr);
+            }
          }
 
          EmitAudit(now, TokenAuditAction.TotpVerified, TokenFormat.Hotp, subjectKey, succeeded: true);
@@ -564,6 +581,7 @@ public sealed class TotpService : ITotpService
 
       if (!TryNormalizeRecoveryCode(candidateCode, normalized, out var normLen))
       {
+         normalized.Clear();
          var lockedOut = RecordFailureIfConfigured(subjectKey, _defaultOptions, now);
          var err = lockedOut
             ? TokenError.Create(TokenErrorCode.LockedOut, "MFA recovery verification locked out after exceeding maximum failed attempts.")
@@ -597,7 +615,7 @@ public sealed class TotpService : ITotpService
          {
             var entry = hashedCodes[i];
 
-            if (entry.Hash is null || entry.Hash.Length != 32 || entry.Salt is null || entry.Salt.Length is < 8 or > 64)
+            if (entry is null || entry.Hash is null || entry.Hash.Length != 32 || entry.Salt is null || entry.Salt.Length is < 8 or > 64)
             {
                continue;
             }
@@ -610,15 +628,23 @@ public sealed class TotpService : ITotpService
                {
                   if (!string.Equals(loadedPepperKeyId, entry.PepperKeyId, StringComparison.Ordinal))
                   {
-                     var exp = _recoveryPepperProvider.TryExportKey(entry.PepperKeyId.AsSpan(), pepperBuf, out loadedPepperLen);
+                     var exp = _recoveryPepperProvider.TryExportKey(entry.PepperKeyId.AsSpan(), pepperBuf, out var exportedLen);
 
                      if (exp.Failed)
                      {
+                        CryptographicOperations.ZeroMemory(pepperBuf);
+                        loadedPepperKeyId = null;
+                        loadedPepperLen = 0;
+                        hasActivePepper = false;
+                        activePepperLen = 0;
                         lastKeyError = exp.Error;
                         continue;
                      }
 
                      loadedPepperKeyId = entry.PepperKeyId;
+                     loadedPepperLen = exportedLen;
+                     hasActivePepper = false;
+                     activePepperLen = 0;
                   }
 
                   effectivePepperLen = loadedPepperLen;
@@ -627,20 +653,32 @@ public sealed class TotpService : ITotpService
                {
                   if (!hasActivePepper || loadedPepperKeyId is not null)
                   {
-                     var exp = _recoveryPepperProvider.TryExportActiveKey(pepperBuf, out _, out activePepperLen);
+                     var exp = _recoveryPepperProvider.TryExportActiveKey(pepperBuf, out _, out var exportedLen);
 
                      if (exp.Failed)
                      {
+                        CryptographicOperations.ZeroMemory(pepperBuf);
+                        loadedPepperKeyId = null;
+                        loadedPepperLen = 0;
+                        hasActivePepper = false;
+                        activePepperLen = 0;
                         lastKeyError = exp.Error;
                         continue;
                      }
 
                      hasActivePepper = true;
+                     activePepperLen = exportedLen;
                      loadedPepperKeyId = null;
+                     loadedPepperLen = 0;
                   }
 
                   effectivePepperLen = activePepperLen;
                }
+            }
+            else if (!string.IsNullOrEmpty(entry.PepperKeyId))
+            {
+               lastKeyError = TokenError.KeyNotFound(entry.PepperKeyId);
+               continue;
             }
 
             evaluatedCount++;
@@ -661,9 +699,14 @@ public sealed class TotpService : ITotpService
 
          if (matchedIndex >= 0)
          {
-            if (!string.IsNullOrWhiteSpace(subjectKey))
+            if (!string.IsNullOrWhiteSpace(subjectKey) && _replayStore is not null)
             {
-               _replayStore?.ResetFailures(subjectKey);
+               if (!_replayStore.TryResetFailuresIfNotLockedOut(subjectKey, now))
+               {
+                  var lockErr = TokenError.Create(TokenErrorCode.LockedOut, "MFA recovery verification is temporarily locked out.");
+                  EmitAudit(now, TokenAuditAction.TotpLockedOut, TokenFormat.RecoveryCode, subjectKey, succeeded: false, lockErr.Code, lockErr.Message);
+                  return new(lockErr);
+               }
             }
 
             EmitAudit(now, TokenAuditAction.RecoveryCodeConsumed, TokenFormat.RecoveryCode, subjectKey, succeeded: true);
@@ -750,6 +793,7 @@ public sealed class TotpService : ITotpService
       }
 
       Span<byte> scratch = stackalloc byte[maxDecoded];
+      string canonicalSecret;
 
       try
       {
@@ -757,6 +801,8 @@ public sealed class TotpService : ITotpService
          {
             throw new ArgumentException("TOTP secret must be valid RFC 4648 Base32.", nameof(secretBase32));
          }
+
+         canonicalSecret = Base32Codec.Encode(scratch[..decodedLen]);
       }
       finally
       {
@@ -773,11 +819,10 @@ public sealed class TotpService : ITotpService
 
       var escapedIssuer = Uri.EscapeDataString(issuer.Trim());
       var escapedAccount = Uri.EscapeDataString(accountName.Trim());
-      var escapedSecret = Uri.EscapeDataString(secretBase32.Trim());
 
       return string.Create(
          CultureInfo.InvariantCulture,
-         $"otpauth://totp/{escapedIssuer}:{escapedAccount}?secret={escapedSecret}&issuer={escapedIssuer}&algorithm={algLabel}&digits={opts.Digits}&period={opts.PeriodSeconds}");
+         $"otpauth://totp/{escapedIssuer}:{escapedAccount}?secret={canonicalSecret}&issuer={escapedIssuer}&algorithm={algLabel}&digits={opts.Digits}&period={opts.PeriodSeconds}");
    }
 
    private static long ComputeTimeStep(DateTimeOffset timestampUtc, int periodSeconds)

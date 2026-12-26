@@ -80,6 +80,11 @@ public sealed class InMemoryOneTimeTokenConsumptionStore : IOneTimeTokenConsumpt
          if (_entries.Count >= _maxEntries)
          {
             PruneOrEvictUnderLock(nowTicks);
+
+            if (_failClosedOnActiveEviction && nowTicks < _activeEvictionWatermarkTicks)
+            {
+               return false;
+            }
          }
 
          _entries[tokenId] = new ConsumptionEntry(1, expTicks);

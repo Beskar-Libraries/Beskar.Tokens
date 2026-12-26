@@ -44,7 +44,7 @@ public static class TokenServiceCollectionExtensions
 
          if (symmetricKeyTemplate is not null)
          {
-            services.TryAddSingleton<ISymmetricTokenKeyProvider>(_ => symmetricKeyTemplate.Clone());
+            services.TryAddSingleton<ISymmetricTokenKeyProvider>(sp => symmetricKeyTemplate.Clone(sp.GetService<TimeProvider>()));
          }
          else
          {

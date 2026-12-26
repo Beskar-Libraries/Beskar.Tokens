@@ -219,12 +219,16 @@ public sealed class InMemorySymmetricTokenKeyProvider : ISymmetricTokenKeyProvid
 
    /// <summary>Creates an independent clone with copied key material so disposing one DI provider cannot zero another's keys.</summary>
    public InMemorySymmetricTokenKeyProvider Clone()
+      => Clone(timeProviderOverride: null);
+
+   /// <summary>Creates an independent clone with copied key material and an optional replacement <see cref="TimeProvider"/>.</summary>
+   public InMemorySymmetricTokenKeyProvider Clone(TimeProvider? timeProviderOverride)
    {
       lock (_gate)
       {
          ObjectDisposedException.ThrowIf(_disposed, this);
 
-         var copy = new InMemorySymmetricTokenKeyProvider(_timeProvider);
+         var copy = new InMemorySymmetricTokenKeyProvider(timeProviderOverride ?? _timeProvider);
 
          foreach (var pair in _keys)
          {

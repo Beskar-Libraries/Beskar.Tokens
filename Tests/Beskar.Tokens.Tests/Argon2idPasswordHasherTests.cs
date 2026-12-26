@@ -154,7 +154,12 @@ public sealed class Argon2idPasswordHasherTests
    {
       var lowCostHasher = new Argon2idPasswordHasher(options: PasswordHasherOptions.Testing);
       var higherCostHasher = new Argon2idPasswordHasher(
-         options: PasswordHasherOptions.Testing with { MemorySizeKiB = 128, Iterations = 3 });
+         options: PasswordHasherOptions.Testing with
+         {
+            MemorySizeKiB = 128,
+            Iterations = 3,
+            AllowLegacyPbkdf2Verification = true
+         });
 
       var oldArgonHash = lowCostHasher.HashPassword("UpgradeMe!1".AsSpan()).Success!;
       var upgraded = higherCostHasher.VerifyPassword("UpgradeMe!1".AsSpan(), oldArgonHash.AsSpan());

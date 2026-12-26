@@ -77,6 +77,11 @@ public sealed class Argon2idPasswordHasher : IPasswordHasher
                return new(exportRes.Error);
             }
 
+            if (keyBytes is < 16 or > 64)
+            {
+               return new(TokenError.InvalidArgument("Active pepper key length must be between 16 and 64 bytes."));
+            }
+
             if (!InMemoryPasswordPepperProvider.IsValidPhcKeyId(exportedKeyId.AsSpan()))
             {
                return new(TokenError.InvalidArgument("Active pepper key identifier is not valid for PHC format."));
@@ -161,7 +166,8 @@ public sealed class Argon2idPasswordHasher : IPasswordHasher
                passwordRent.AsSpan(0, passwordLen),
                salt[..saltLen],
                expectedHash[..hashLen],
-               actualHash[..hashLen]);
+               actualHash[..hashLen],
+               associatedData);
             EmitAudit(
                legacyRes.IsValid ? TokenAuditAction.PasswordVerified : TokenAuditAction.PasswordVerificationFailed,
                keyId: null,
@@ -175,7 +181,7 @@ public sealed class Argon2idPasswordHasher : IPasswordHasher
             || header.Parallelism > _options.MaxAllowedParallelism
             || header.Iterations < 1
             || header.Iterations > _options.MaxAllowedIterations
-            || header.MemorySizeKiB < 8 * header.Parallelism
+            || header.MemorySizeKiB < 8L * header.Parallelism
             || header.MemorySizeKiB > _options.MaxAllowedMemorySizeKiB)
          {
             var err = TokenError.PayloadTooLarge("Encoded Argon2 parameters exceed configured verification ceilings.");
@@ -200,6 +206,13 @@ public sealed class Argon2idPasswordHasher : IPasswordHasher
             {
                EmitAudit(TokenAuditAction.PasswordVerificationFailed, header.PepperKeyId, succeeded: false, exportRes.Error.Code, "pepper-export-failed");
                return PasswordVerificationResult.Failed(exportRes.Error, header.Algorithm, header.PepperKeyId);
+            }
+
+            if (keyBytes is < 16 or > 64)
+            {
+               var err = TokenError.InvalidArgument("Exported pepper key length must be between 16 and 64 bytes.");
+               EmitAudit(TokenAuditAction.PasswordVerificationFailed, header.PepperKeyId, succeeded: false, err.Code, "pepper-length-invalid");
+               return PasswordVerificationResult.Failed(err, header.Algorithm, header.PepperKeyId);
             }
 
             DeriveDomainSeparatedPepper(rawPepper[..keyBytes], header.PepperKeyId.AsSpan(), derivedPepper);
@@ -312,7 +325,9 @@ public sealed class Argon2idPasswordHasher : IPasswordHasher
          {
             var exportRes = _pepperProvider.TryExportActivePepper(rawPepper, out var keyId, out var keyBytes);
 
-            if (!exportRes.Failed)
+            if (!exportRes.Failed
+               && keyBytes is >= 16 and <= 64
+               && InMemoryPasswordPepperProvider.IsValidPhcKeyId(keyId.AsSpan()))
             {
                DeriveDomainSeparatedPepper(rawPepper[..keyBytes], keyId.AsSpan(), derivedPepper);
                hasPepper = true;
@@ -348,7 +363,8 @@ public sealed class Argon2idPasswordHasher : IPasswordHasher
       ReadOnlySpan<byte> passwordUtf8,
       ReadOnlySpan<byte> salt,
       ReadOnlySpan<byte> expectedHash,
-      Span<byte> actualHash)
+      Span<byte> actualHash,
+      ReadOnlySpan<byte> associatedData)
    {
       if (!_options.AllowLegacyPbkdf2Verification)
       {
@@ -357,7 +373,28 @@ public sealed class Argon2idPasswordHasher : IPasswordHasher
             header.Algorithm);
       }
 
-      if (header.Iterations < 1 || header.Iterations > _options.MaxAllowedPbkdf2Iterations)
+      if (_options.UsePepper && _pepperProvider is not null && !_options.AllowUnpepperedVerification)
+      {
+         return PasswordVerificationResult.Failed(
+            TokenError.InvalidSignature("Unpeppered legacy PBKDF2 password hashes are disallowed by policy."),
+            header.Algorithm);
+      }
+
+      if (!associatedData.IsEmpty)
+      {
+         return PasswordVerificationResult.Failed(
+            new TokenError(TokenErrorCode.UnsupportedAlgorithm, "Legacy PBKDF2 password hashes do not support associated data binding."),
+            header.Algorithm);
+      }
+
+      if (header.Iterations < _options.MinAllowedPbkdf2Iterations)
+      {
+         return PasswordVerificationResult.Failed(
+            TokenError.InvalidArgument("Legacy PBKDF2 iteration count is below the configured verification floor."),
+            header.Algorithm);
+      }
+
+      if (header.Iterations > _options.MaxAllowedPbkdf2Iterations)
       {
          return PasswordVerificationResult.Failed(
             new TokenError(TokenErrorCode.PayloadTooLarge, "Legacy PBKDF2 iteration count exceeds verification ceiling."),
@@ -427,6 +464,12 @@ public sealed class Argon2idPasswordHasher : IPasswordHasher
          return false;
       }
 
+      if (HasUnpairedSurrogates(password))
+      {
+         error = TokenError.InvalidArgument("Password contains invalid Unicode surrogate sequences.");
+         return false;
+      }
+
       ReadOnlySpan<char> normalizedSpan = password;
 
       if (_options.NormalizeUnicode && !IsAsciiOnly(password))
@@ -455,6 +498,30 @@ public sealed class Argon2idPasswordHasher : IPasswordHasher
          ZeroAndReturn(rented, utf8Count);
          throw;
       }
+   }
+
+   private static bool HasUnpairedSurrogates(ReadOnlySpan<char> value)
+   {
+      for (var i = 0; i < value.Length; i++)
+      {
+         var ch = value[i];
+
+         if (char.IsHighSurrogate(ch))
+         {
+            if (i + 1 >= value.Length || !char.IsLowSurrogate(value[i + 1]))
+            {
+               return true;
+            }
+
+            i++;
+         }
+         else if (char.IsLowSurrogate(ch))
+         {
+            return true;
+         }
+      }
+
+      return false;
    }
 
    private static bool IsAsciiOnly(ReadOnlySpan<char> value)
@@ -519,6 +586,23 @@ public sealed class Argon2idPasswordHasher : IPasswordHasher
 
    private static void ValidateOptions(PasswordHasherOptions options)
    {
+      var maxMemoryCap = Array.MaxLength / 128;
+
+      if (options.MaxAllowedParallelism is < 1 or > 0x00FF_FFFF)
+      {
+         throw new ArgumentOutOfRangeException(nameof(options), "MaxAllowedParallelism must be between 1 and 16,777,215.");
+      }
+
+      if (options.MaxAllowedIterations < 1)
+      {
+         throw new ArgumentOutOfRangeException(nameof(options), "MaxAllowedIterations must be at least 1.");
+      }
+
+      if (options.MaxAllowedMemorySizeKiB < 8 || options.MaxAllowedMemorySizeKiB > maxMemoryCap)
+      {
+         throw new ArgumentOutOfRangeException(nameof(options), $"MaxAllowedMemorySizeKiB must be between 8 and {maxMemoryCap}.");
+      }
+
       if (options.DegreeOfParallelism < 1 || options.DegreeOfParallelism > options.MaxAllowedParallelism)
       {
          throw new ArgumentOutOfRangeException(nameof(options), "DegreeOfParallelism must be between 1 and MaxAllowedParallelism.");
@@ -529,7 +613,7 @@ public sealed class Argon2idPasswordHasher : IPasswordHasher
          throw new ArgumentOutOfRangeException(nameof(options), "Iterations must be between 1 and MaxAllowedIterations.");
       }
 
-      if (options.MemorySizeKiB < 8 * options.DegreeOfParallelism || options.MemorySizeKiB > options.MaxAllowedMemorySizeKiB)
+      if (options.MemorySizeKiB < 8L * options.DegreeOfParallelism || options.MemorySizeKiB > options.MaxAllowedMemorySizeKiB)
       {
          throw new ArgumentOutOfRangeException(nameof(options), "MemorySizeKiB must be between 8 * DegreeOfParallelism and MaxAllowedMemorySizeKiB.");
       }
@@ -552,6 +636,11 @@ public sealed class Argon2idPasswordHasher : IPasswordHasher
       if (options.MaxAllowedPbkdf2Iterations < 1_000)
       {
          throw new ArgumentOutOfRangeException(nameof(options), "MaxAllowedPbkdf2Iterations must be at least 1,000.");
+      }
+
+      if (options.MinAllowedPbkdf2Iterations < 1 || options.MinAllowedPbkdf2Iterations > options.MaxAllowedPbkdf2Iterations)
+      {
+         throw new ArgumentOutOfRangeException(nameof(options), "MinAllowedPbkdf2Iterations must be between 1 and MaxAllowedPbkdf2Iterations.");
       }
    }
 }

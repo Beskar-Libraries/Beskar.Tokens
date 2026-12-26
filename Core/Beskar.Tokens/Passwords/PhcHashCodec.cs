@@ -138,7 +138,7 @@ internal static class PhcHashCodec
 
       if (!TryReadSegment(ref rest, out var versionSeg)
          || !versionSeg.StartsWith("v=".AsSpan(), StringComparison.Ordinal)
-         || !int.TryParse(versionSeg[2..], NumberStyles.None, CultureInfo.InvariantCulture, out var version)
+         || !TryParseCanonicalInt(versionSeg[2..], out var version)
          || version != 19)
       {
          return false;
@@ -197,7 +197,7 @@ internal static class PhcHashCodec
 
          if (name.SequenceEqual("m".AsSpan()))
          {
-            if (hasM || !int.TryParse(val, NumberStyles.None, CultureInfo.InvariantCulture, out memoryKiB))
+            if (hasM || !TryParseCanonicalInt(val, out memoryKiB))
             {
                return false;
             }
@@ -206,7 +206,7 @@ internal static class PhcHashCodec
          }
          else if (name.SequenceEqual("t".AsSpan()))
          {
-            if (hasT || !int.TryParse(val, NumberStyles.None, CultureInfo.InvariantCulture, out iterations))
+            if (hasT || !TryParseCanonicalInt(val, out iterations))
             {
                return false;
             }
@@ -215,7 +215,7 @@ internal static class PhcHashCodec
          }
          else if (name.SequenceEqual("p".AsSpan()))
          {
-            if (hasP || !int.TryParse(val, NumberStyles.None, CultureInfo.InvariantCulture, out parallelism))
+            if (hasP || !TryParseCanonicalInt(val, out parallelism))
             {
                return false;
             }
@@ -279,7 +279,7 @@ internal static class PhcHashCodec
       var hashSeg = rest;
 
       if (!paramSeg.StartsWith("i=".AsSpan(), StringComparison.Ordinal)
-         || !int.TryParse(paramSeg[2..], NumberStyles.None, CultureInfo.InvariantCulture, out var iterations)
+         || !TryParseCanonicalInt(paramSeg[2..], out var iterations)
          || iterations < 1)
       {
          return false;
@@ -295,6 +295,18 @@ internal static class PhcHashCodec
 
       header = new ParsedPhcHeader(algorithm, Version: 0, MemorySizeKiB: 0, Iterations: iterations, Parallelism: 1, PepperKeyId: null);
       return true;
+   }
+
+   private static bool TryParseCanonicalInt(ReadOnlySpan<char> value, out int result)
+   {
+      result = 0;
+
+      if (value.IsEmpty || (value.Length > 1 && value[0] == '0'))
+      {
+         return false;
+      }
+
+      return int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out result);
    }
 
    private static bool TryReadSegment(ref ReadOnlySpan<char> remaining, out ReadOnlySpan<char> segment)
