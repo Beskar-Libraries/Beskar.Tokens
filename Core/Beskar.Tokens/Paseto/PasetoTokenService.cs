@@ -109,9 +109,21 @@ public sealed class PasetoTokenService : IPasetoTokenService
       }
 
       var expiresAt = now.Add(request.Lifetime);
-      var tokenId = string.IsNullOrWhiteSpace(request.TokenId)
-         ? Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture)
-         : request.TokenId;
+      string tokenId;
+
+      if (string.IsNullOrWhiteSpace(request.TokenId))
+      {
+         tokenId = Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+      }
+      else
+      {
+         if (!IsValidTokenId(request.TokenId.AsSpan()))
+         {
+            return new(TokenError.InvalidArgument("PASETO TokenId cannot contain leading/trailing whitespace, control characters, or exceed 256 characters."));
+         }
+
+         tokenId = request.TokenId;
+      }
 
       using var payloadWriter = new ZeroingPooledBufferWriter(512);
       WritePayloadJson(payloadWriter, request, now, expiresAt, tokenId);
@@ -156,9 +168,9 @@ public sealed class PasetoTokenService : IPasetoTokenService
                }
             }
 
-            if (keyLen < 32)
+            if (keyLen != 32)
             {
-               return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, "PASETO local tokens require at least a 32-byte symmetric key."));
+               return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, "PASETO local tokens require an exact 32-byte symmetric key."));
             }
 
             RandomNumberGenerator.Fill(nonce);
@@ -346,6 +358,13 @@ public sealed class PasetoTokenService : IPasetoTokenService
             EmitAudit(now, TokenAuditAction.PasetoValidationFailed, format, null, null, null, null, succeeded: false, err.Code, err.Message);
             return new(err);
          }
+      }
+
+      if (opts.RequireKeyId && string.IsNullOrEmpty(footerKeyId))
+      {
+         var err = TokenError.Create(TokenErrorCode.InvalidFooter, "PASETO 'kid' footer claim is required.");
+         EmitAudit(now, TokenAuditAction.PasetoValidationFailed, format, null, null, null, null, succeeded: false, err.Code, err.Message);
+         return new(err);
       }
 
       if (!StrictBase64Url.TryGetExactDecodedLength(bodySegment.Length, out var bodyDecodedLen) || bodyDecodedLen <= 0)
@@ -627,6 +646,15 @@ public sealed class PasetoTokenService : IPasetoTokenService
       PasetoValidationOptions opts,
       DateTimeOffset now)
    {
+      var minBody = NonceLength + (version == PasetoVersion.V3 ? V3TagLength : V4TagLength);
+
+      if (bodyBytes.Length < minBody)
+      {
+         var err = TokenError.Malformed("PASETO local body is truncated.");
+         EmitAudit(now, TokenAuditAction.PasetoValidationFailed, format, null, null, null, footerKeyId, succeeded: false, err.Code, err.Message);
+         return new(err);
+      }
+
       if (_symmetricKeyProvider is null)
       {
          var err = TokenError.Create(TokenErrorCode.KeyNotFound, "No symmetric key provider is configured for PASETO local validation.");
@@ -664,18 +692,9 @@ public sealed class PasetoTokenService : IPasetoTokenService
             }
          }
 
-         if (keyLen < 32)
+         if (keyLen != 32)
          {
-            var err = TokenError.Create(TokenErrorCode.KeyPurposeMismatch, "PASETO local decryption requires at least a 32-byte key.");
-            EmitAudit(now, TokenAuditAction.PasetoValidationFailed, format, null, null, null, resolvedKeyId, succeeded: false, err.Code, err.Message);
-            return new(err);
-         }
-
-         var minBody = NonceLength + (version == PasetoVersion.V3 ? V3TagLength : V4TagLength);
-
-         if (bodyBytes.Length < minBody)
-         {
-            var err = TokenError.Malformed("PASETO local body is truncated.");
+            var err = TokenError.Create(TokenErrorCode.KeyPurposeMismatch, "PASETO local decryption requires an exact 32-byte key.");
             EmitAudit(now, TokenAuditAction.PasetoValidationFailed, format, null, null, null, resolvedKeyId, succeeded: false, err.Code, err.Message);
             return new(err);
          }
@@ -823,6 +842,7 @@ public sealed class PasetoTokenService : IPasetoTokenService
       DateTimeOffset? exp = null;
       DateTimeOffset? authTime = null;
       List<string>? scopes = null;
+      var seenScopeClaim = false;
       List<string>? roles = null;
       List<string>? amr = null;
       List<TokenClaim>? custom = null;
@@ -873,6 +893,12 @@ public sealed class PasetoTokenService : IPasetoTokenService
                   }
 
                   jti = reader.GetString();
+
+                  if (!string.IsNullOrWhiteSpace(jti) && !IsValidTokenId(jti.AsSpan()))
+                  {
+                     return new(TokenError.Create(TokenErrorCode.InvalidPayload, "PASETO 'jti' claim contains invalid whitespace, control characters, or exceeds maximum length."));
+                  }
+
                   break;
 
                case "tid":
@@ -931,6 +957,12 @@ public sealed class PasetoTokenService : IPasetoTokenService
 
                case "scope":
                case "scp":
+                  if (seenScopeClaim)
+                  {
+                     return new(TokenError.Create(TokenErrorCode.InvalidPayload, "PASETO payload cannot contain both 'scope' and 'scp' claims."));
+                  }
+
+                  seenScopeClaim = true;
                   scopes ??= new List<string>(4);
 
                   if (!StrictJsonClaimsCodec.TryReadScopeList(ref reader, scopes))
@@ -1025,10 +1057,22 @@ public sealed class PasetoTokenService : IPasetoTokenService
 
       if (opts.CheckRevocation
          && _revocationProvider is not null
-         && !string.IsNullOrEmpty(jti)
-         && _revocationProvider.IsRevoked(jti.AsSpan()))
+         && !string.IsNullOrEmpty(jti))
       {
-         return new(TokenError.Revoked("PASETO token has been revoked."));
+         if (_revocationProvider.IsRevoked(jti.AsSpan()))
+         {
+            return new(TokenError.Revoked("PASETO token has been revoked."));
+         }
+
+         if (exp.HasValue)
+         {
+            var postRevNow = _timeProvider.GetUtcNow();
+
+            if (postRevNow >= exp.Value && postRevNow - exp.Value >= skew)
+            {
+               return new(TokenError.Expired("PASETO token has expired."));
+            }
+         }
       }
 
       var scopeArr = scopes is { Count: > 0 } ? scopes.ToArray() : [];
@@ -1315,7 +1359,7 @@ public sealed class PasetoTokenService : IPasetoTokenService
 
    private static bool IsValidFooterKeyId(ReadOnlySpan<char> keyId)
    {
-      if (keyId.Length > 128)
+      if (keyId.IsEmpty || keyId.IsWhiteSpace() || keyId.Length > 128)
       {
          return false;
       }
@@ -1323,6 +1367,24 @@ public sealed class PasetoTokenService : IPasetoTokenService
       for (var i = 0; i < keyId.Length; i++)
       {
          if (char.IsControl(keyId[i]))
+         {
+            return false;
+         }
+      }
+
+      return true;
+   }
+
+   private static bool IsValidTokenId(ReadOnlySpan<char> tokenId)
+   {
+      if (tokenId.IsEmpty || tokenId.Length > 256 || char.IsWhiteSpace(tokenId[0]) || char.IsWhiteSpace(tokenId[^1]))
+      {
+         return false;
+      }
+
+      for (var i = 0; i < tokenId.Length; i++)
+      {
+         if (char.IsControl(tokenId[i]))
          {
             return false;
          }

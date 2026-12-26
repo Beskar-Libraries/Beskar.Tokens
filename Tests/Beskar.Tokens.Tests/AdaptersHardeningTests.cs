@@ -1043,6 +1043,23 @@ public sealed class AdaptersHardeningTests
             var body = await resp.Content.ReadAsStringAsync();
             await Assert.That(body.Contains("MfaRequired", StringComparison.Ordinal)).IsTrue();
          }
+
+         var badTenantJwt = jwt.Issue(new JwtIssueRequest
+         {
+            Subject = "user-bad-tid",
+            TenantId = "bad\ttenant",
+            PermissionMask = TestApiPermissionMask.OrdersRead.ToCompactString(),
+            Lifetime = TimeSpan.FromMinutes(10)
+         }).Success!;
+
+         using (var req = new HttpRequestMessage(HttpMethod.Get, "/mfa-check"))
+         {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", badTenantJwt);
+            var resp = await client.SendAsync(req);
+            await Assert.That(resp.StatusCode).IsEqualTo(HttpStatusCode.Forbidden);
+            var body = await resp.Content.ReadAsStringAsync();
+            await Assert.That(body.Contains("TenantMismatch", StringComparison.Ordinal)).IsTrue();
+         }
       }
       finally
       {

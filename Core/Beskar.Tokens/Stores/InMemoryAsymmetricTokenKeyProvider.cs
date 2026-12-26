@@ -19,12 +19,14 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 {
    private static ReadOnlySpan<byte> PasetoV3PublicHeader => "v3.public."u8;
 
+   private const int DisposedBit = int.MinValue;
+
    private readonly ReaderWriterLockSlim _gate = new(LockRecursionPolicy.NoRecursion);
    private readonly Dictionary<string, AsymmetricKeyEntry> _keys = new(StringComparer.Ordinal);
    private readonly TimeProvider _timeProvider;
    private readonly IEd25519Provider _ed25519;
    private readonly int _maxKeys;
-   private int _disposed;
+   private int _lockState;
 
    /// <summary>Initializes a new <see cref="InMemoryAsymmetricTokenKeyProvider"/>.</summary>
    public InMemoryAsymmetricTokenKeyProvider(
@@ -53,7 +55,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          }
          finally
          {
-            _gate.ExitReadLock();
+            ExitReadLock();
          }
       }
    }
@@ -74,7 +76,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
       finally
       {
-         _gate.ExitWriteLock();
+         ExitWriteLock();
       }
    }
 
@@ -300,7 +302,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          }
          finally
          {
-            _gate.ExitWriteLock();
+            ExitWriteLock();
          }
       }
       finally
@@ -376,7 +378,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
       finally
       {
-         _gate.ExitWriteLock();
+         ExitWriteLock();
       }
    }
 
@@ -690,7 +692,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          }
          finally
          {
-            _gate.ExitWriteLock();
+            ExitWriteLock();
          }
       }
       catch (Exception ex) when (ex is JsonException or InvalidOperationException)
@@ -731,7 +733,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
       finally
       {
-         _gate.ExitWriteLock();
+         ExitWriteLock();
       }
    }
 
@@ -863,7 +865,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
       finally
       {
-         _gate.ExitReadLock();
+         ExitReadLock();
       }
    }
 
@@ -931,7 +933,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
       finally
       {
-         _gate.ExitReadLock();
+         ExitReadLock();
       }
    }
 
@@ -1018,7 +1020,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
       finally
       {
-         _gate.ExitReadLock();
+         ExitReadLock();
       }
    }
 
@@ -1093,7 +1095,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
       finally
       {
-         _gate.ExitReadLock();
+         ExitReadLock();
       }
    }
 
@@ -1167,7 +1169,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
       finally
       {
-         _gate.ExitReadLock();
+         ExitReadLock();
       }
    }
 
@@ -1239,7 +1241,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
       finally
       {
-         _gate.ExitReadLock();
+         ExitReadLock();
       }
    }
 
@@ -1269,16 +1271,26 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
       finally
       {
-         _gate.ExitReadLock();
+         ExitReadLock();
       }
    }
 
    /// <inheritdoc />
    public void Dispose()
    {
-      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      while (true)
       {
-         return;
+         var state = Volatile.Read(ref _lockState);
+
+         if ((state & DisposedBit) != 0)
+         {
+            return;
+         }
+
+         if (Interlocked.CompareExchange(ref _lockState, (state | DisposedBit) + 1, state) == state)
+         {
+            break;
+         }
       }
 
       try
@@ -1305,65 +1317,87 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          {
             _gate.ExitWriteLock();
          }
-
-         _gate.Dispose();
       }
-      catch (Exception ex) when (ex is ObjectDisposedException or SynchronizationLockException)
+      finally
       {
-         // ignored
+         EndLockUse();
       }
    }
 
-   private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+   private bool IsDisposed => (Volatile.Read(ref _lockState) & DisposedBit) != 0;
+
+   private bool TryBeginLockUse()
+   {
+      while (true)
+      {
+         var state = Volatile.Read(ref _lockState);
+
+         if ((state & DisposedBit) != 0)
+         {
+            return false;
+         }
+
+         if (Interlocked.CompareExchange(ref _lockState, state + 1, state) == state)
+         {
+            return true;
+         }
+      }
+   }
+
+   private void EndLockUse()
+   {
+      if (Interlocked.Decrement(ref _lockState) == DisposedBit)
+      {
+         _gate.Dispose();
+      }
+   }
 
    private bool TryEnterReadLock()
    {
-      if (IsDisposed)
+      if (!TryBeginLockUse())
       {
          return false;
       }
 
-      try
-      {
-         _gate.EnterReadLock();
-      }
-      catch (ObjectDisposedException)
-      {
-         return false;
-      }
+      _gate.EnterReadLock();
 
       if (IsDisposed)
       {
-         _gate.ExitReadLock();
+         ExitReadLock();
          return false;
       }
 
       return true;
+   }
+
+   private void ExitReadLock()
+   {
+      _gate.ExitReadLock();
+      EndLockUse();
    }
 
    private bool TryEnterWriteLock()
    {
-      if (IsDisposed)
+      if (!TryBeginLockUse())
       {
          return false;
       }
 
-      try
-      {
-         _gate.EnterWriteLock();
-      }
-      catch (ObjectDisposedException)
-      {
-         return false;
-      }
+      _gate.EnterWriteLock();
 
       if (IsDisposed)
       {
-         _gate.ExitWriteLock();
+         ExitWriteLock();
          return false;
       }
 
       return true;
+   }
+
+   private void ExitWriteLock()
+   {
+      _gate.ExitWriteLock();
+      EndLockUse();
    }
 
    private void EnterWriteLockOrThrow()
@@ -1538,7 +1572,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
       finally
       {
-         _gate.ExitWriteLock();
+         ExitWriteLock();
       }
    }
 
@@ -1602,7 +1636,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
       finally
       {
-         _gate.ExitWriteLock();
+         ExitWriteLock();
       }
    }
 
@@ -2072,7 +2106,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
       }
       finally
       {
-         _gate.ExitWriteLock();
+         ExitWriteLock();
       }
    }
 
@@ -2252,7 +2286,17 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          return new((AsymmetricKeyEntry?)null);
       }
 
-      if (string.IsNullOrWhiteSpace(kid) || !IsValidKeyIdSpan(kid.AsSpan()) || string.IsNullOrWhiteSpace(kty))
+      if (string.IsNullOrWhiteSpace(kty))
+      {
+         return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWK signing entry must include valid 'kty'."));
+      }
+
+      if (kty is not ("AKP" or "OKP" or "EC" or "RSA"))
+      {
+         return new((AsymmetricKeyEntry?)null);
+      }
+
+      if (string.IsNullOrWhiteSpace(kid) || !IsValidKeyIdSpan(kid.AsSpan()))
       {
          return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWK signing entry must include valid 'kid' and 'kty'."));
       }
@@ -2267,14 +2311,9 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             _ => (default(AsymmetricKeyAlgorithm), (MLDsaAlgorithm?)null)
          };
 
-         if (mldsaAlg is null)
+         if (mldsaAlg is null || !MLDsa.IsSupported)
          {
             return new((AsymmetricKeyEntry?)null);
-         }
-
-         if (!MLDsa.IsSupported)
-         {
-            return new(TokenError.Create(TokenErrorCode.UnsupportedAlgorithm, "ML-DSA (FIPS 204) is not supported by the current operating system cryptographic provider."));
          }
 
          var expectedPubLen = mldsaAlg.PublicKeySizeInBytes;
@@ -2330,7 +2369,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
       if (string.Equals(kty, "OKP", StringComparison.Ordinal))
       {
-         if (!string.Equals(crv, "Ed25519", StringComparison.Ordinal) || string.IsNullOrEmpty(x))
+         if (!string.Equals(crv, "Ed25519", StringComparison.Ordinal))
          {
             return new((AsymmetricKeyEntry?)null);
          }
@@ -2338,6 +2377,11 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
          if (alg is not null && !string.Equals(alg, "EdDSA", StringComparison.Ordinal))
          {
             return new(TokenError.Create(TokenErrorCode.InvalidPayload, $"JWK OKP Ed25519 'alg' value '{alg}' is not compatible with EdDSA."));
+         }
+
+         if (string.IsNullOrEmpty(x))
+         {
+            return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWK Ed25519 'x' coordinate is missing."));
          }
 
          var pubBytes = new byte[32];
@@ -2482,9 +2526,13 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWK RSA parameters are not valid canonical Base64Url."));
          }
 
-         if (nBytes[0] == 0 || eBytes[0] == 0 || !IsValidRsaPublicExponent(eBytes))
+         if (nBytes[0] == 0
+            || (nLen == 256 && nBytes[0] < 0x80)
+            || (nBytes[^1] & 1) == 0
+            || eBytes[0] == 0
+            || !IsValidRsaPublicExponent(eBytes))
          {
-            return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWK RSA modulus or exponent violates RFC 7518 canonical Base64urlUInt or minimum exponent rules."));
+            return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWK RSA modulus or exponent violates RFC 7518 canonical Base64urlUInt or minimum strength rules."));
          }
 
          var rsa = RSA.Create();

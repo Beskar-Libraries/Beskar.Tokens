@@ -1,4 +1,5 @@
 using System.Buffers.Text;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Beskar.Tokens.Contracts.Enums;
@@ -144,6 +145,175 @@ public sealed class JwtTokenServiceTests
          CheckRevocation = false
       });
       await Assert.That(expiredRes.Error.Code).IsEqualTo(TokenErrorCode.Expired);
+   }
+
+   [Test]
+   public async Task RevokedJwtRemainsRejectedThroughoutClockSkewWindow()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero));
+      using var sym = InMemorySymmetricTokenKeyProvider.CreateRandom(32, "hmac", clock);
+      var rev = new InMemoryTokenRevocationProvider(clock);
+      var jwt = new JwtTokenService(sym, revocationProvider: rev, timeProvider: clock);
+
+      var issued = jwt.Issue(new JwtIssueRequest
+      {
+         Algorithm = JwtAlgorithm.HS256,
+         Subject = "user-skew",
+         Lifetime = TimeSpan.FromMinutes(5)
+      }).Success!;
+
+      var validated = jwt.Validate(issued.AsSpan(), new JwtValidationOptions
+      {
+         AllowedAlgorithms = [JwtAlgorithm.HS256]
+      }).Success!;
+
+      rev.Revoke(validated.TokenId!, validated.ExpiresAtUtc!.Value);
+
+      clock.Advance(TimeSpan.FromMinutes(5) + TimeSpan.FromSeconds(15));
+      var insideSkew = jwt.Validate(issued.AsSpan(), new JwtValidationOptions
+      {
+         AllowedAlgorithms = [JwtAlgorithm.HS256],
+         ClockSkew = TimeSpan.FromSeconds(30)
+      });
+      await Assert.That(insideSkew.Failed).IsTrue();
+      await Assert.That(insideSkew.Error.Code).IsEqualTo(TokenErrorCode.Revoked);
+
+      clock.Advance(TimeSpan.FromSeconds(15));
+      var pastSkew = jwt.Validate(issued.AsSpan(), new JwtValidationOptions
+      {
+         AllowedAlgorithms = [JwtAlgorithm.HS256],
+         ClockSkew = TimeSpan.FromSeconds(30)
+      });
+      await Assert.That(pastSkew.Failed).IsTrue();
+      await Assert.That(pastSkew.Error.Code).IsEqualTo(TokenErrorCode.Expired);
+   }
+
+   [Test]
+   public async Task JwtRejectsEmptyKeyIdDualScopeClaimsWhitespaceTokenIdAndEnforcesRequireKeyId()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero));
+      var rawKey = RandomNumberGenerator.GetBytes(32);
+      using var sym = new InMemorySymmetricTokenKeyProvider(clock);
+      sym.AddOrRotateKey("k1", rawKey, makeActive: true);
+      var jwt = new JwtTokenService(sym, timeProvider: clock);
+
+      var paddedJtiIssue = jwt.Issue(new JwtIssueRequest
+      {
+         Algorithm = JwtAlgorithm.HS256,
+         Subject = "user-1",
+         TokenId = " tok-1 "
+      });
+      await Assert.That(paddedJtiIssue.Failed).IsTrue();
+      await Assert.That(paddedJtiIssue.Error.Code).IsEqualTo(TokenErrorCode.InvalidArgument);
+
+      var exp = clock.GetUtcNow().AddMinutes(10).ToUnixTimeSeconds();
+      var emptyKidToken = SignRawHs256(rawKey, "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"\"}", $"{{\"sub\":\"u1\",\"exp\":{exp}}}");
+      var emptyKidRes = jwt.Validate(emptyKidToken.AsSpan(), new JwtValidationOptions { AllowedAlgorithms = [JwtAlgorithm.HS256] });
+      await Assert.That(emptyKidRes.Failed).IsTrue();
+      await Assert.That(emptyKidRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidHeader);
+
+      var keylessToken = SignRawHs256(rawKey, "{\"alg\":\"HS256\",\"typ\":\"JWT\"}", $"{{\"sub\":\"u1\",\"exp\":{exp}}}");
+      var requireKidRes = jwt.Validate(keylessToken.AsSpan(), new JwtValidationOptions
+      {
+         AllowedAlgorithms = [JwtAlgorithm.HS256],
+         RequireKeyId = true
+      });
+      await Assert.That(requireKidRes.Failed).IsTrue();
+      await Assert.That(requireKidRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidHeader);
+
+      var dualScopeToken = SignRawHs256(rawKey, "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"k1\"}", $"{{\"sub\":\"u1\",\"scope\":\"read\",\"scp\":[\"admin\"],\"exp\":{exp}}}");
+      var dualScopeRes = jwt.Validate(dualScopeToken.AsSpan(), new JwtValidationOptions { AllowedAlgorithms = [JwtAlgorithm.HS256] });
+      await Assert.That(dualScopeRes.Failed).IsTrue();
+      await Assert.That(dualScopeRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidPayload);
+
+      var paddedJtiToken = SignRawHs256(rawKey, "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"k1\"}", $"{{\"sub\":\"u1\",\"jti\":\" tok-1 \",\"exp\":{exp}}}");
+      var paddedJtiRes = jwt.Validate(paddedJtiToken.AsSpan(), new JwtValidationOptions { AllowedAlgorithms = [JwtAlgorithm.HS256] });
+      await Assert.That(paddedJtiRes.Failed).IsTrue();
+      await Assert.That(paddedJtiRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidPayload);
+   }
+
+   [Test]
+   public async Task AsymmetricProviderHandlesConcurrentDisposeAndStrictJwksValidation()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero));
+      using var provider = new InMemoryAsymmetricTokenKeyProvider(clock);
+      provider.GenerateKey("ed-1", AsymmetricKeyAlgorithm.Ed25519, makeActive: true);
+
+      var sig = new byte[64];
+      var signRes = provider.TrySignJwt(JwtAlgorithm.EdDSA, "payload"u8, sig, out var sigLen, "ed-1");
+      await Assert.That(signRes.Failed).IsFalse();
+
+      var unexpectedExceptions = 0;
+
+      using (var barrier = new ManualResetEventSlim(false))
+      {
+         var readers = new Task[4];
+
+         for (var i = 0; i < readers.Length; i++)
+         {
+            readers[i] = Task.Run(() =>
+            {
+               barrier.Wait();
+
+               for (var j = 0; j < 200; j++)
+               {
+                  try
+                  {
+                     _ = provider.TryVerifyJwt(JwtAlgorithm.EdDSA, "ed-1".AsSpan(), "payload"u8, sig.AsSpan(0, sigLen));
+                  }
+                  catch (Exception)
+                  {
+                     Interlocked.Increment(ref unexpectedExceptions);
+                  }
+               }
+            });
+         }
+
+         var disposer = Task.Run(() =>
+         {
+            barrier.Wait();
+            provider.Dispose();
+         });
+
+         barrier.Set();
+         await Task.WhenAll([.. readers, disposer]);
+      }
+
+      await Assert.That(unexpectedExceptions).IsEqualTo(0);
+
+      using var jwksVerifier = new InMemoryAsymmetricTokenKeyProvider(clock);
+      var emptyOkpX = "{\"keys\":[{\"kty\":\"OKP\",\"use\":\"sig\",\"kid\":\"ed-empty\",\"alg\":\"ES256\",\"crv\":\"Ed25519\",\"x\":\"\"}]}";
+      var emptyOkpRes = jwksVerifier.ImportJwksJson(emptyOkpX.AsSpan());
+      await Assert.That(emptyOkpRes.Failed).IsTrue();
+      await Assert.That(emptyOkpRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidPayload);
+
+      var sub2048Modulus = new byte[256];
+      sub2048Modulus[0] = 0x7F;
+      sub2048Modulus[255] = 0x01;
+      var sub2048Jwks = $"{{\"keys\":[{{\"kty\":\"RSA\",\"use\":\"sig\",\"kid\":\"rsa-2047\",\"alg\":\"RS256\",\"n\":\"{Base64Url.EncodeToString(sub2048Modulus)}\",\"e\":\"AQAB\"}}]}}";
+      var sub2048Res = jwksVerifier.ImportJwksJson(sub2048Jwks.AsSpan());
+      await Assert.That(sub2048Res.Failed).IsTrue();
+      await Assert.That(sub2048Res.Error.Code).IsEqualTo(TokenErrorCode.InvalidPayload);
+
+      var evenModulus = new byte[256];
+      evenModulus[0] = 0xC1;
+      evenModulus[255] = 0x02;
+      var evenJwks = $"{{\"keys\":[{{\"kty\":\"RSA\",\"use\":\"sig\",\"kid\":\"rsa-even\",\"alg\":\"RS256\",\"n\":\"{Base64Url.EncodeToString(evenModulus)}\",\"e\":\"AQAB\"}}]}}";
+      var evenRes = jwksVerifier.ImportJwksJson(evenJwks.AsSpan());
+      await Assert.That(evenRes.Failed).IsTrue();
+      await Assert.That(evenRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidPayload);
+
+      var unknownKtyWithoutKid = "{\"keys\":[{\"kty\":\"oct\",\"use\":\"sig\"},{\"kty\":\"OKP\",\"use\":\"sig\",\"kid\":\"ed-ok\",\"alg\":\"EdDSA\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}]}";
+      var unknownKtyRes = jwksVerifier.ImportJwksJson(unknownKtyWithoutKid.AsSpan());
+      await Assert.That(unknownKtyRes.Failed).IsFalse();
+      await Assert.That(unknownKtyRes.Success).IsEqualTo(1);
+   }
+
+   private static string SignRawHs256(byte[] key, string headerJson, string payloadJson)
+   {
+      var signingInput = $"{B64(headerJson)}.{B64(payloadJson)}";
+      var mac = HMACSHA256.HashData(key, Encoding.ASCII.GetBytes(signingInput));
+      return $"{signingInput}.{Base64Url.EncodeToString(mac)}";
    }
 
    private static string B64(string utf8)

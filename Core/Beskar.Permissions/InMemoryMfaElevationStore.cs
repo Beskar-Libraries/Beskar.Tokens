@@ -94,10 +94,15 @@ public sealed class InMemoryMfaElevationStore : IMfaElevationStore
             var atGlobalCap = _totalCount >= _maxEntries;
             var atTenantCap = existingBucket is not null && existingBucket.Count >= _maxEntriesPerTenant;
 
-            if (atGlobalCap || atTenantCap || _writesSincePrune >= Math.Max(MinPruneThreshold, _totalCount))
+            if (atGlobalCap || _writesSincePrune >= Math.Max(MinPruneThreshold, _totalCount))
             {
                PruneExpiredLocked(now);
                _writesSincePrune = 0;
+               _tenants.TryGetValue(tenantKey, out existingBucket);
+            }
+            else if (atTenantCap)
+            {
+               PruneExpiredInTenantLocked(tenantKey, existingBucket!, now);
                _tenants.TryGetValue(tenantKey, out existingBucket);
             }
 
@@ -305,6 +310,56 @@ public sealed class InMemoryMfaElevationStore : IMfaElevationStore
       }
 
       return ValueTask.FromResult(removed);
+   }
+
+   private void PruneExpiredInTenantLocked(string tenantKey, TenantElevationBucket bucket, DateTimeOffset now)
+   {
+      List<string>? emptySubjects = null;
+
+      foreach (var (subjectId, subjectGrants) in bucket.BySubject)
+      {
+         List<SubjectElevationKey>? expiredKeys = null;
+
+         foreach (var (key, grant) in subjectGrants)
+         {
+            if (grant.ExpiresAtUtc <= now)
+            {
+               expiredKeys ??= new List<SubjectElevationKey>(4);
+               expiredKeys.Add(key);
+            }
+         }
+
+         if (expiredKeys is not null)
+         {
+            for (var i = 0; i < expiredKeys.Count; i++)
+            {
+               if (subjectGrants.Remove(expiredKeys[i]))
+               {
+                  bucket.Count--;
+                  _totalCount--;
+               }
+            }
+
+            if (subjectGrants.Count == 0)
+            {
+               emptySubjects ??= new List<string>(4);
+               emptySubjects.Add(subjectId);
+            }
+         }
+      }
+
+      if (emptySubjects is not null)
+      {
+         for (var i = 0; i < emptySubjects.Count; i++)
+         {
+            bucket.BySubject.Remove(emptySubjects[i]);
+         }
+      }
+
+      if (bucket.Count == 0)
+      {
+         _tenants.Remove(tenantKey);
+      }
    }
 
    private void PruneExpiredLocked(DateTimeOffset now)

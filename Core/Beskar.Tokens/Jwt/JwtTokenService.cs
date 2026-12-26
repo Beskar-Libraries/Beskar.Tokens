@@ -98,9 +98,21 @@ public sealed class JwtTokenService : IJwtTokenService
       }
 
       var expiresAt = now.Add(request.Lifetime);
-      var tokenId = string.IsNullOrWhiteSpace(request.TokenId)
-         ? Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture)
-         : request.TokenId;
+      string tokenId;
+
+      if (string.IsNullOrWhiteSpace(request.TokenId))
+      {
+         tokenId = Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+      }
+      else
+      {
+         if (!IsValidTokenId(request.TokenId.AsSpan()))
+         {
+            return new(TokenError.InvalidArgument("JWT TokenId cannot contain leading/trailing whitespace, control characters, or exceed 256 characters."));
+         }
+
+         tokenId = request.TokenId;
+      }
 
       var isSymmetric = IsSymmetricAlgorithm(request.Algorithm);
       Span<byte> symKeyBuf = stackalloc byte[MaxSymmetricKeyBytes];
@@ -379,6 +391,13 @@ public sealed class JwtTokenService : IJwtTokenService
       {
          var err = TokenError.Create(TokenErrorCode.InvalidHeader, "JWT typ header does not match RequiredType.");
          EmitAudit(now, TokenAuditAction.JwtValidationFailed, null, null, null, header.KeyId, succeeded: false, err.Code, err.Message);
+         return new(err);
+      }
+
+      if (opts.RequireKeyId && string.IsNullOrEmpty(header.KeyId))
+      {
+         var err = TokenError.Create(TokenErrorCode.InvalidHeader, "JWT 'kid' header is required.");
+         EmitAudit(now, TokenAuditAction.JwtValidationFailed, null, null, null, null, succeeded: false, err.Code, err.Message);
          return new(err);
       }
 
@@ -744,6 +763,7 @@ public sealed class JwtTokenService : IJwtTokenService
       DateTimeOffset? authTime = null;
       List<string>? audiences = null;
       List<string>? scopes = null;
+      var seenScopeClaim = false;
       List<string>? roles = null;
       List<string>? amr = null;
       List<TokenClaim>? custom = null;
@@ -795,6 +815,12 @@ public sealed class JwtTokenService : IJwtTokenService
                   }
 
                   jti = reader.GetString();
+
+                  if (!string.IsNullOrWhiteSpace(jti) && !IsValidTokenId(jti.AsSpan()))
+                  {
+                     return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWT 'jti' claim contains invalid whitespace, control characters, or exceeds maximum length."));
+                  }
+
                   break;
 
                case "tid":
@@ -853,6 +879,12 @@ public sealed class JwtTokenService : IJwtTokenService
 
                case "scope":
                case "scp":
+                  if (seenScopeClaim)
+                  {
+                     return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWT payload cannot contain both 'scope' and 'scp' claims."));
+                  }
+
+                  seenScopeClaim = true;
                   scopes ??= new List<string>(4);
 
                   if (!StrictJsonClaimsCodec.TryReadScopeList(ref reader, scopes))
@@ -964,10 +996,22 @@ public sealed class JwtTokenService : IJwtTokenService
 
       if (opts.CheckRevocation
          && _revocationProvider is not null
-         && !string.IsNullOrEmpty(jti)
-         && _revocationProvider.IsRevoked(jti.AsSpan()))
+         && !string.IsNullOrEmpty(jti))
       {
-         return new(TokenError.Revoked("JWT has been revoked."));
+         if (_revocationProvider.IsRevoked(jti.AsSpan()))
+         {
+            return new(TokenError.Revoked("JWT has been revoked."));
+         }
+
+         if (exp.HasValue)
+         {
+            var postRevNow = _timeProvider.GetUtcNow();
+
+            if (postRevNow >= exp.Value && postRevNow - exp.Value >= skew)
+            {
+               return new(TokenError.Expired("JWT has expired."));
+            }
+         }
       }
 
       var scopeArr = scopes is { Count: > 0 } ? scopes.ToArray() : [];
@@ -1359,7 +1403,7 @@ public sealed class JwtTokenService : IJwtTokenService
 
    private static bool IsValidHeaderKeyId(ReadOnlySpan<char> keyId)
    {
-      if (keyId.Length > 128)
+      if (keyId.IsEmpty || keyId.IsWhiteSpace() || keyId.Length > 128)
       {
          return false;
       }
@@ -1367,6 +1411,24 @@ public sealed class JwtTokenService : IJwtTokenService
       for (var i = 0; i < keyId.Length; i++)
       {
          if (char.IsControl(keyId[i]))
+         {
+            return false;
+         }
+      }
+
+      return true;
+   }
+
+   private static bool IsValidTokenId(ReadOnlySpan<char> tokenId)
+   {
+      if (tokenId.IsEmpty || tokenId.Length > 256 || char.IsWhiteSpace(tokenId[0]) || char.IsWhiteSpace(tokenId[^1]))
+      {
+         return false;
+      }
+
+      for (var i = 0; i < tokenId.Length; i++)
+      {
+         if (char.IsControl(tokenId[i]))
          {
             return false;
          }

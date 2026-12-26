@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using Beskar.Memory.Results;
 using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Contracts.Interfaces;
 using Beskar.Secrets.Keys;
@@ -294,5 +295,84 @@ public sealed class Argon2idPasswordHasherTests
       }
 
       await Assert.That(threw).IsTrue();
+   }
+
+   [Test]
+   public async Task VerifyDummyMatchesVerifyPasswordShortCircuitOnInvalidInputs()
+   {
+      using var innerPepper = InMemoryPasswordPepperProvider.CreateRandom(32, "pep_v1");
+      var countingPepper = new CountingPasswordPepperProvider(innerPepper);
+      var hasher = new Argon2idPasswordHasher(countingPepper, PasswordHasherOptions.Testing);
+
+      var oversized = new string('x', PasswordHasherOptions.Testing.MaxPasswordLengthBytes + 1);
+      var unpairedSurrogate = "abc\uD800def";
+      var noncharacter = "abc\uFFFEdef";
+
+      hasher.VerifyDummy(ReadOnlySpan<char>.Empty);
+      hasher.VerifyDummy(oversized.AsSpan());
+      hasher.VerifyDummy(unpairedSurrogate.AsSpan());
+      hasher.VerifyDummy(noncharacter.AsSpan());
+
+      await Assert.That(countingPepper.ActiveExportCount).IsEqualTo(0);
+
+      hasher.VerifyDummy("ValidPassword!123".AsSpan());
+
+      await Assert.That(countingPepper.ActiveExportCount).IsEqualTo(1);
+   }
+
+   [Test]
+   public async Task PasswordOperationsReturnInvalidArgumentForUnicodeNoncharacters()
+   {
+      var hasher = new Argon2idPasswordHasher(options: PasswordHasherOptions.Testing);
+      var validHash = hasher.HashPassword("ValidPass!42".AsSpan()).Success!;
+      var noncharacterPassword = "pass\uFFFEword";
+
+      var hashResult = hasher.HashPassword(noncharacterPassword.AsSpan());
+      var verifyResult = hasher.VerifyPassword(noncharacterPassword.AsSpan(), validHash.AsSpan());
+
+      await Assert.That(hashResult.Failed).IsTrue();
+      await Assert.That(hashResult.Error.Code).IsEqualTo(TokenErrorCode.InvalidArgument);
+      await Assert.That(verifyResult.IsValid).IsFalse();
+      await Assert.That(verifyResult.Error?.Code).IsEqualTo(TokenErrorCode.InvalidArgument);
+   }
+
+   [Test]
+   public async Task InMemoryPasswordPepperProviderRejectsOverwritingActiveKeyDuringRotation()
+   {
+      using var pepper = InMemoryPasswordPepperProvider.CreateRandom(32, "pep_v1");
+      var hasher = new Argon2idPasswordHasher(pepper, PasswordHasherOptions.Testing);
+      var encoded = hasher.HashPassword("RotateGuard!99".AsSpan()).Success!;
+
+      var threw = false;
+
+      try
+      {
+         pepper.Rotate("pep_v1");
+      }
+      catch (InvalidOperationException)
+      {
+         threw = true;
+      }
+
+      await Assert.That(threw).IsTrue();
+
+      var verify = hasher.VerifyPassword("RotateGuard!99".AsSpan(), encoded.AsSpan());
+      await Assert.That(verify.IsValid).IsTrue();
+   }
+
+   private sealed class CountingPasswordPepperProvider(IPasswordPepperProvider inner) : IPasswordPepperProvider
+   {
+      private int _activeExportCount;
+
+      public int ActiveExportCount => Volatile.Read(ref _activeExportCount);
+
+      public VoidResult<TokenError> TryExportActivePepper(Span<byte> destination, out string keyId, out int bytesWritten)
+      {
+         Interlocked.Increment(ref _activeExportCount);
+         return inner.TryExportActivePepper(destination, out keyId, out bytesWritten);
+      }
+
+      public VoidResult<TokenError> TryExportPepper(ReadOnlySpan<char> keyId, Span<byte> destination, out int bytesWritten)
+         => inner.TryExportPepper(keyId, destination, out bytesWritten);
    }
 }

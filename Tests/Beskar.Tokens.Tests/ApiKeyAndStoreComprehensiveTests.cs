@@ -404,7 +404,12 @@ public sealed class ApiKeyAndStoreComprehensiveTests
    public async Task InMemoryTokenRevocationProviderEnforcesTickExpiryAndFailClosedWatermark(int maxEntries, bool failClosed)
    {
       var clock = new DeterministicTestClock(BaseTime);
-      var store = new InMemoryTokenRevocationProvider(clock, maxEntries: maxEntries, pruneThreshold: 1024, failClosedOnActiveEviction: failClosed);
+      var store = new InMemoryTokenRevocationProvider(
+         clock,
+         maxEntries: maxEntries,
+         pruneThreshold: 1024,
+         failClosedOnActiveEviction: failClosed,
+         clockSkewGrace: TimeSpan.Zero);
 
       store.Revoke("tok-short", BaseTime.AddMinutes(5));
       await Assert.That(store.IsRevoked("tok-short".AsSpan())).IsTrue();

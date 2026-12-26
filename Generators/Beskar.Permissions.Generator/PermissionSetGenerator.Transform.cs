@@ -833,7 +833,7 @@ public sealed partial class PermissionSetGenerator
                scopeToMember,
                wildcardBuckets,
                allMask,
-               expandImplications: true,
+               expandImplications: false,
                out var resolvedMask,
                out var singleDeprecatedName))
             {
@@ -922,13 +922,14 @@ public sealed partial class PermissionSetGenerator
          return [];
       }
 
+      var resolvedDirectGrants = new BitMask512Spec[rawRoles.Count];
       var resolvedRoleMasks = new BitMask512Spec[rawRoles.Count];
       var resolvedRoleDenies = new BitMask512Spec[rawRoles.Count];
       var visitState = new byte[rawRoles.Count];
 
       for (var i = 0; i < rawRoles.Count; i++)
       {
-         if (!ComputeRoleMask(i, rawRoles, directMasks, denyMasks, inheritIndices, resolvedRoleMasks, resolvedRoleDenies, visitState, enumSymbol.Name, diagnostics))
+         if (!ComputeRoleMask(i, rawRoles, rawMembers, closures, directMasks, denyMasks, inheritIndices, resolvedDirectGrants, resolvedRoleMasks, resolvedRoleDenies, visitState, enumSymbol.Name, diagnostics))
          {
             hasError = true;
          }
@@ -1074,9 +1075,12 @@ public sealed partial class PermissionSetGenerator
    private static bool ComputeRoleMask(
       int index,
       List<RawRoleEntry> roles,
+      List<RawMemberEntry> rawMembers,
+      BitMask512Spec[] closures,
       BitMask512Spec[] directMasks,
       BitMask512Spec[] denyMasks,
       int[][] inheritIndices,
+      BitMask512Spec[] resolvedDirectGrants,
       BitMask512Spec[] resolvedMasks,
       BitMask512Spec[] resolvedDenies,
       byte[] visitState,
@@ -1100,7 +1104,7 @@ public sealed partial class PermissionSetGenerator
       }
 
       visitState[index] = 1;
-      var mask = directMasks[index];
+      var combinedDirect = directMasks[index];
       var effectiveDeny = denyMasks[index];
       var parents = inheritIndices[index];
 
@@ -1108,17 +1112,29 @@ public sealed partial class PermissionSetGenerator
       {
          var parent = parents[i];
 
-         if (!ComputeRoleMask(parent, roles, directMasks, denyMasks, inheritIndices, resolvedMasks, resolvedDenies, visitState, enumName, diagnostics))
+         if (!ComputeRoleMask(parent, roles, rawMembers, closures, directMasks, denyMasks, inheritIndices, resolvedDirectGrants, resolvedMasks, resolvedDenies, visitState, enumName, diagnostics))
          {
             return false;
          }
 
-         mask = mask.Union(resolvedMasks[parent]);
+         combinedDirect = combinedDirect.Union(resolvedDirectGrants[parent]);
          effectiveDeny = effectiveDeny.Union(resolvedDenies[parent]);
       }
 
+      var unDeniedDirect = combinedDirect.Except(effectiveDeny);
+      var expanded = unDeniedDirect;
+
+      for (var i = 0; i < rawMembers.Count; i++)
+      {
+         if (unDeniedDirect.HasBit(rawMembers[i].BitIndex))
+         {
+            expanded = expanded.Union(closures[i]);
+         }
+      }
+
+      resolvedDirectGrants[index] = combinedDirect;
       resolvedDenies[index] = effectiveDeny;
-      resolvedMasks[index] = mask.Except(effectiveDeny);
+      resolvedMasks[index] = expanded.Except(effectiveDeny);
       visitState[index] = 2;
       return true;
    }
@@ -1290,11 +1306,12 @@ public sealed partial class PermissionSetGenerator
    private static bool IsValidMaskTypeName(string typeName)
       => SyntaxFacts.IsValidIdentifier(typeName)
          && SyntaxFacts.GetKeywordKind(typeName) == SyntaxKind.None
+         && SyntaxFacts.GetContextualKeywordKind(typeName) == SyntaxKind.None
          && !IsContextualTypeKeyword(typeName)
          && !IsReservedMaskStructMemberName(typeName);
 
    private static bool IsContextualTypeKeyword(string identifier)
-      => identifier is "file" or "var" or "nint" or "nuint" or "scoped" or "dynamic" or "notnull" or "unmanaged";
+      => identifier is "file" or "var" or "nint" or "nuint" or "scoped" or "dynamic" or "notnull" or "unmanaged" or "extension" or "record" or "partial" or "required";
 
    private static bool IsReservedMaskStructMemberName(string identifier)
       => identifier is "_mask"

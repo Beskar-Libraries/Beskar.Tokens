@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using Beskar.Memory.Owners;
@@ -698,8 +699,8 @@ public sealed class ApiKeyService : IApiKeyService
       finally
       {
          CryptographicOperations.ZeroMemory(pepperBuf);
-         secretChars.Clear();
-         fullKeySpan.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(secretChars));
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(fullKeySpan));
       }
    }
 

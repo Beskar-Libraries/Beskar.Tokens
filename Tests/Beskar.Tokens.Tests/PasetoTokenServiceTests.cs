@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using Beskar.Tokens.Contracts.Enums;
 using Beskar.Tokens.Contracts.Models;
@@ -104,5 +106,101 @@ public sealed class PasetoTokenServiceTests
          ImplicitAssertion = assertion
       });
       await Assert.That(disallowedVersion.Error.Code).IsEqualTo(TokenErrorCode.UnsupportedVersion);
+   }
+
+   [Test]
+   public async Task RevokedPasetoRemainsRejectedThroughoutClockSkewWindow()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero));
+      using var sym = InMemorySymmetricTokenKeyProvider.CreateRandom(32, "p4", clock);
+      var rev = new InMemoryTokenRevocationProvider(clock);
+      var svc = new PasetoTokenService(sym, revocationProvider: rev, timeProvider: clock);
+
+      var token = svc.Issue(new PasetoIssueRequest
+      {
+         Version = PasetoVersion.V4,
+         Purpose = PasetoPurpose.Local,
+         Subject = "user-paseto-skew",
+         Lifetime = TimeSpan.FromMinutes(5)
+      }).Success!;
+
+      var ok = svc.Validate(token.AsSpan()).Success!;
+      rev.Revoke(ok.TokenId!, ok.ExpiresAtUtc!.Value);
+
+      clock.Advance(TimeSpan.FromMinutes(5) + TimeSpan.FromSeconds(15));
+      var insideSkew = svc.Validate(token.AsSpan(), new PasetoValidationOptions { ClockSkew = TimeSpan.FromSeconds(30) });
+      await Assert.That(insideSkew.Failed).IsTrue();
+      await Assert.That(insideSkew.Error.Code).IsEqualTo(TokenErrorCode.Revoked);
+
+      clock.Advance(TimeSpan.FromSeconds(15));
+      var pastSkew = svc.Validate(token.AsSpan(), new PasetoValidationOptions { ClockSkew = TimeSpan.FromSeconds(30) });
+      await Assert.That(pastSkew.Failed).IsTrue();
+      await Assert.That(pastSkew.Error.Code).IsEqualTo(TokenErrorCode.Expired);
+   }
+
+   [Test]
+   public async Task PasetoLocalRequiresExact32ByteKeyAndRejectsEmptyFooterKeyIdAndDualScopes()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero));
+      using var oversizedSym = InMemorySymmetricTokenKeyProvider.CreateRandom(64, "oversized", clock);
+      var oversizedSvc = new PasetoTokenService(oversizedSym, timeProvider: clock);
+
+      var issueV4 = oversizedSvc.Issue(new PasetoIssueRequest
+      {
+         Version = PasetoVersion.V4,
+         Purpose = PasetoPurpose.Local,
+         Subject = "user-1"
+      });
+      var issueV3 = oversizedSvc.Issue(new PasetoIssueRequest
+      {
+         Version = PasetoVersion.V3,
+         Purpose = PasetoPurpose.Local,
+         Subject = "user-1"
+      });
+
+      await Assert.That(issueV4.Failed).IsTrue();
+      await Assert.That(issueV4.Error.Code).IsEqualTo(TokenErrorCode.KeyPurposeMismatch);
+      await Assert.That(issueV3.Failed).IsTrue();
+      await Assert.That(issueV3.Error.Code).IsEqualTo(TokenErrorCode.KeyPurposeMismatch);
+
+      var key32 = new byte[32];
+      RandomNumberGenerator.Fill(key32);
+      var nonce32 = new byte[32];
+      RandomNumberGenerator.Fill(nonce32);
+      using var validSym = new InMemorySymmetricTokenKeyProvider(clock);
+      validSym.AddOrRotateKey("k1", key32, makeActive: true);
+      var validSvc = new PasetoTokenService(validSym, timeProvider: clock);
+
+      var expIso = clock.GetUtcNow().AddMinutes(10).ToString("O", CultureInfo.InvariantCulture);
+      var emptyKidToken = PasetoTokenService.EncryptV4LocalRaw(
+         key32,
+         nonce32,
+         Encoding.UTF8.GetBytes($"{{\"sub\":\"u1\",\"exp\":\"{expIso}\"}}"),
+         "{\"kid\":\"\"}"u8,
+         ReadOnlySpan<byte>.Empty);
+      var emptyKidRes = validSvc.Validate(emptyKidToken.AsSpan());
+      await Assert.That(emptyKidRes.Failed).IsTrue();
+      await Assert.That(emptyKidRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidFooter);
+
+      var keylessToken = validSvc.Issue(new PasetoIssueRequest
+      {
+         Version = PasetoVersion.V4,
+         Purpose = PasetoPurpose.Local,
+         Subject = "u1",
+         EmbedKeyIdInFooter = false
+      }).Success!;
+      var requireKidRes = validSvc.Validate(keylessToken.AsSpan(), new PasetoValidationOptions { RequireKeyId = true });
+      await Assert.That(requireKidRes.Failed).IsTrue();
+      await Assert.That(requireKidRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidFooter);
+
+      var dualScopeToken = PasetoTokenService.EncryptV4LocalRaw(
+         key32,
+         nonce32,
+         Encoding.UTF8.GetBytes($"{{\"sub\":\"u1\",\"scope\":\"read\",\"scp\":[\"admin\"],\"exp\":\"{expIso}\"}}"),
+         "{\"kid\":\"k1\"}"u8,
+         ReadOnlySpan<byte>.Empty);
+      var dualScopeRes = validSvc.Validate(dualScopeToken.AsSpan());
+      await Assert.That(dualScopeRes.Failed).IsTrue();
+      await Assert.That(dualScopeRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidPayload);
    }
 }

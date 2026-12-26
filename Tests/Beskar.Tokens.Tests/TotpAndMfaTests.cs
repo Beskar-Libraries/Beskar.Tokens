@@ -1,4 +1,5 @@
 using Beskar.Tokens.Contracts.Enums;
+using Beskar.Tokens.Contracts.Interfaces;
 using Beskar.Tokens.Contracts.Models;
 using Beskar.Tokens.Crypto;
 using Beskar.Tokens.Mfa;
@@ -81,5 +82,94 @@ public sealed class TotpAndMfaTests
       batch.HashedCodes[2] = batch.HashedCodes[2] with { IsConsumed = true, ConsumedAtUtc = clock.GetUtcNow() };
       var reuseRes = svc.VerifyRecoveryCode(batch.PlaintextCodes[2].AsSpan(), batch.HashedCodes, "tenant1:alice");
       await Assert.That(reuseRes.Error.Code).IsEqualTo(TokenErrorCode.AlreadyConsumed);
+   }
+
+   [Test]
+   public async Task InMemoryMfaReplayStoreResetsExpiredFailureWindowsAndRejectsExpiredReplayRetention()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 23, 12, 0, 0, TimeSpan.Zero));
+      var replay = new InMemoryMfaReplayStore(clock);
+
+      await Assert.That(replay.TryConsumeTimeStep("user-exp", 100, clock.GetUtcNow())).IsFalse();
+      await Assert.That(replay.TryConsumeTimeStep("user-exp", 100, clock.GetUtcNow().AddSeconds(-1))).IsFalse();
+      await Assert.That(replay.TryConsumeTimeStep("user-exp", 100, clock.GetUtcNow().AddSeconds(60))).IsTrue();
+      await Assert.That(replay.TryConsumeTimeStep("user-exp", 100, clock.GetUtcNow().AddSeconds(60))).IsFalse();
+
+      var lockout = TimeSpan.FromMinutes(10);
+      await Assert.That(replay.RecordFailure("user-stale", 3, lockout, clock.GetUtcNow())).IsFalse();
+      await Assert.That(replay.RecordFailure("user-stale", 3, lockout, clock.GetUtcNow())).IsFalse();
+
+      clock.Advance(TimeSpan.FromMinutes(11));
+
+      await Assert.That(replay.RecordFailure("user-stale", 3, lockout, clock.GetUtcNow())).IsFalse();
+      await Assert.That(replay.IsLockedOut("user-stale", clock.GetUtcNow(), out _)).IsFalse();
+   }
+
+   [Test]
+   public async Task TotpVerifyResetsFailuresOnCustomReplayStoreWhenReplayProtectionIsEnabled()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 23, 12, 0, 0, TimeSpan.Zero));
+      var customStore = new SplitResponsibilityMfaReplayStore();
+      var opts = new TotpOptions
+      {
+         Digits = 6,
+         PeriodSeconds = 30,
+         EnforceReplayProtection = true,
+         MaxFailedAttempts = 3,
+         LockoutDuration = TimeSpan.FromMinutes(10)
+      };
+      var svc = new TotpService(customStore, timeProvider: clock, defaultOptions: opts);
+      var secret = new byte[20];
+      secret.AsSpan().Fill(0x42);
+
+      var code = new char[6];
+      svc.TryComputeTotp(secret, code, out _, clock.GetUtcNow(), opts);
+
+      _ = svc.VerifyTotp(secret, "000000".AsSpan(), "u:split", opts);
+      _ = svc.VerifyTotp(secret, "000000".AsSpan(), "u:split", opts);
+      await Assert.That(customStore.Failures).IsEqualTo(2);
+
+      var verified = svc.VerifyTotp(secret, code, "u:split", opts);
+      await Assert.That(verified.Failed).IsFalse();
+      await Assert.That(customStore.Failures).IsEqualTo(0);
+   }
+
+   private sealed class SplitResponsibilityMfaReplayStore : IMfaReplayStore
+   {
+      private long _lastStep = long.MinValue;
+
+      public int Failures { get; private set; }
+
+      public bool IsLockedOut(string subjectKey, DateTimeOffset nowUtc, out DateTimeOffset? lockoutEndsAtUtc)
+      {
+         lockoutEndsAtUtc = null;
+         return false;
+      }
+
+      public bool TryConsumeTimeStep(string subjectKey, long timeStep, DateTimeOffset expiresAtUtc)
+      {
+         if (timeStep <= _lastStep)
+         {
+            return false;
+         }
+
+         _lastStep = timeStep;
+         return true;
+      }
+
+      public bool RecordFailure(string subjectKey, int maxFailedAttempts, TimeSpan lockoutDuration, DateTimeOffset nowUtc)
+      {
+         Failures++;
+         return false;
+      }
+
+      public void ResetFailures(string subjectKey)
+         => Failures = 0;
+
+      public bool TryResetFailuresIfNotLockedOut(string subjectKey, DateTimeOffset nowUtc)
+      {
+         Failures = 0;
+         return true;
+      }
    }
 }

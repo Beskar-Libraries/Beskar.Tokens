@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Security.Cryptography;
+using Beskar.Permissions;
 using Beskar.Permissions.Contracts.Enums;
 using Beskar.Permissions.Contracts.Interfaces;
 using Beskar.Permissions.DependencyInjection;
@@ -353,5 +354,124 @@ public sealed class PipelinesAndSecretsAdaptersComprehensiveTests
       await Assert.That(principal).IsNotNull();
       await Assert.That(principal!.UserId).IsEqualTo("svc:worker");
       await Assert.That(principal.TenantId).IsEqualTo("acme");
+   }
+
+   [Test]
+   public async Task CompositePipelineAuthenticatorAuditsFailedApiKeysRejectsControlCharsAndEnforcesApiKeyCeilingOnClones()
+   {
+      var clock = new DeterministicTestClock(BaseTime);
+      using var sym = InMemorySymmetricTokenKeyProvider.CreateRandom(32, "pipe-sec", clock);
+      var auditSink = new CapturingTokenAuditSink();
+      var jwt = new JwtTokenService(sym, timeProvider: clock);
+      var apiKeys = new ApiKeyService(new InMemoryApiKeyStore(), sym, auditSink: auditSink, timeProvider: clock);
+      var auth = new CompositePipelineTokenAuthenticator(
+         jwtService: jwt,
+         apiKeyService: apiKeys,
+         timeProvider: clock,
+         options: new CompositePipelineTokenOptions { DefaultIssueFormat = TokenFormat.Jwt });
+
+      var forgedKey = "bsk_live_deadbeef0123456789abcdef0123456789abcdef";
+      await Assert.That(auth.TryAuthenticate(forgedKey.AsSpan(), out _)).IsFalse();
+
+      var events = auditSink.Snapshot();
+      await Assert.That(events.Any(static e => e.Action == TokenAuditAction.ApiKeyValidationFailed && !e.Succeeded)).IsTrue();
+
+      var validKey = (await apiKeys.CreateAsync(new ApiKeyCreateRequest
+      {
+         OwnerId = "svc:narrow",
+         TenantId = "acme",
+         Scopes = ["orders:read"]
+      })).Success!;
+
+      await Assert.That(auth.TryAuthenticate($"\r\n{validKey.PlaintextKey}\n".AsSpan(), out _)).IsFalse();
+
+      var ok = auth.TryAuthenticate(validKey.PlaintextKey.AsSpan(), out var apiPrincipal);
+      await Assert.That(ok).IsTrue();
+
+      var roleStore = new InMemoryRolePermissionStore<TestApiPermissionMask>(TestApiPermissionCatalog.Instance);
+      var ctx = PipelinePermissionBridge.ToPermissionContext(
+         apiPrincipal!,
+         TestApiPermissionCatalog.Instance,
+         roleStore,
+         directGrants: TestApiPermissionMask.AdminRoot,
+         attenuateByTokenScopes: false);
+
+      var engine = new PermissionPolicyEngine<TestApiPermissionMask>(TestApiPermissionCatalog.Instance, clock);
+      var adminReq = ctx.CreateRequest(TestApiPermissionMask.AdminRoot);
+      await Assert.That(engine.Evaluate(in adminReq).IsAllowed).IsFalse();
+
+      var clonedPrincipal = new PipelinePrincipal(
+         apiPrincipal!.UserId,
+         "cloned-display",
+         apiPrincipal.TenantId,
+         apiPrincipal.Roles.ToArray(),
+         apiPrincipal.Scopes.ToArray(),
+         apiPrincipal.ExpiresAtUtc,
+         apiPrincipal.TokenId);
+
+      var threwOnCloneIssue = false;
+
+      try
+      {
+         _ = auth.IssueToken(clonedPrincipal);
+      }
+      catch (ArgumentException)
+      {
+         threwOnCloneIssue = true;
+      }
+
+      await Assert.That(threwOnCloneIssue).IsTrue();
+
+      var nonExpiringUser = new PipelinePrincipal(
+         "user:forever",
+         "Forever User",
+         "acme",
+         ["Viewer"],
+         ["orders:read"],
+         DateTimeOffset.MaxValue,
+         "tok-forever");
+
+      var minted = auth.IssueToken(nonExpiringUser);
+      await Assert.That(string.IsNullOrEmpty(minted)).IsFalse();
+      await Assert.That(auth.TryAuthenticate(minted.AsSpan(), out var verifiedForever)).IsTrue();
+      await Assert.That(verifiedForever!.UserId).IsEqualTo("user:forever");
+   }
+
+   [Test]
+   public async Task SecretsAsymmetricAndPepperProvidersRejectExpiredActiveKeysOnSignAndExport()
+   {
+      var clock = new DeterministicTestClock(BaseTime);
+      using var asymRing = new AsymmetricSigningKeyRing(clock);
+      asymRing.CreateKey("tok-ec", SigningAlgorithm.EcdsaP384Sha384, lifetime: TimeSpan.FromMinutes(5));
+      var asymProvider = new SecretsAsymmetricTokenKeyProvider(asymRing, "tok-ec", clock);
+
+      using var symRing = new InMemoryKeyRing(clock);
+      symRing.CreateKey("pep-key", CipherAlgorithm.Aes256Gcm, KeyPurpose.SymmetricSigning, lifetime: TimeSpan.FromMinutes(5));
+      var pepperProvider = new SecretsPasswordPepperProvider(symRing, "pep-key", KeyPurpose.SymmetricSigning, clock);
+
+      var sigBuf = new byte[96];
+      var activeSignJwt = asymProvider.TrySignJwt(JwtAlgorithm.ES384, "data"u8, sigBuf, out _);
+      var activeSignP3 = asymProvider.TrySignPasetoV3Public("msg"u8, default, default, sigBuf, out _);
+      var activePepper = pepperProvider.TryExportActivePepper(new byte[32], out var activePepKid, out _);
+
+      await Assert.That(activeSignJwt.Failed).IsFalse();
+      await Assert.That(activeSignP3.Failed).IsFalse();
+      await Assert.That(activePepper.Failed).IsFalse();
+
+      clock.Advance(TimeSpan.FromMinutes(6));
+
+      var expiredSignJwt = asymProvider.TrySignJwt(JwtAlgorithm.ES384, "data"u8, sigBuf, out _);
+      var expiredSignP3 = asymProvider.TrySignPasetoV3Public("msg"u8, default, default, sigBuf, out _);
+      var expiredActivePepper = pepperProvider.TryExportActivePepper(new byte[32], out _, out _);
+      var historicalPepper = pepperProvider.TryExportPepper(activePepKid.AsSpan(), new byte[32], out var histLen);
+
+      await Assert.That(expiredSignJwt.Failed).IsTrue();
+      await Assert.That(expiredSignJwt.Error.Code).IsEqualTo(TokenErrorCode.KeyExpired);
+      await Assert.That(expiredSignP3.Failed).IsTrue();
+      await Assert.That(expiredSignP3.Error.Code).IsEqualTo(TokenErrorCode.KeyExpired);
+      await Assert.That(expiredActivePepper.Failed).IsTrue();
+      await Assert.That(expiredActivePepper.Error.Code).IsEqualTo(TokenErrorCode.KeyExpired);
+      await Assert.That(historicalPepper.Failed).IsFalse();
+      await Assert.That(histLen).IsEqualTo(32);
    }
 }

@@ -34,6 +34,9 @@ public sealed class PasetoValidationOptions
    /// <summary>Gets or sets whether a non-empty <c>jti</c> claim is mandatory.</summary>
    public bool RequireTokenId { get; init; }
 
+   /// <summary>Gets or sets whether a non-empty <c>kid</c> footer claim is mandatory (disabling keyless ring fallback).</summary>
+   public bool RequireKeyId { get; init; }
+
    /// <summary>Gets or sets an optional minimum accepted <c>iat</c> timestamp (for global session invalidation).</summary>
    public DateTimeOffset? MinIssuedAtUtc { get; init; }
 

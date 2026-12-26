@@ -17,6 +17,7 @@ public sealed class JwtAndPasetoMatrixTests
 {
    private static readonly DateTimeOffset BaseTime = new(2026, 10, 1, 12, 0, 0, TimeSpan.Zero);
    private static readonly InMemorySymmetricTokenKeyProvider SharedSymmetric64 = CreateSharedSymmetric64();
+   private static readonly InMemorySymmetricTokenKeyProvider SharedSymmetric32 = CreateSharedSymmetric32();
    private static readonly InMemoryAsymmetricTokenKeyProvider SharedAsymmetric = CreateSharedAsymmetric();
 
    [Test]
@@ -332,12 +333,12 @@ public sealed class JwtAndPasetoMatrixTests
    }
 
    [Test]
-   [Arguments(PasetoVersion.V3, PasetoPurpose.Local, "sym64", true)]
-   [Arguments(PasetoVersion.V3, PasetoPurpose.Local, "sym64", false)]
+   [Arguments(PasetoVersion.V3, PasetoPurpose.Local, "sym32", true)]
+   [Arguments(PasetoVersion.V3, PasetoPurpose.Local, "sym32", false)]
    [Arguments(PasetoVersion.V3, PasetoPurpose.Public, "ec384", true)]
    [Arguments(PasetoVersion.V3, PasetoPurpose.Public, "ec384", false)]
-   [Arguments(PasetoVersion.V4, PasetoPurpose.Local, "sym64", true)]
-   [Arguments(PasetoVersion.V4, PasetoPurpose.Local, "sym64", false)]
+   [Arguments(PasetoVersion.V4, PasetoPurpose.Local, "sym32", true)]
+   [Arguments(PasetoVersion.V4, PasetoPurpose.Local, "sym32", false)]
    [Arguments(PasetoVersion.V4, PasetoPurpose.Public, "ed25519", true)]
    [Arguments(PasetoVersion.V4, PasetoPurpose.Public, "ed25519", false)]
    public async Task PasetoIssueValidateImplicitAssertionAndTamperMatrixSucceeds(
@@ -347,7 +348,7 @@ public sealed class JwtAndPasetoMatrixTests
       bool embedFooter)
    {
       var clock = new DeterministicTestClock(BaseTime);
-      var service = new PasetoTokenService(SharedSymmetric64, SharedAsymmetric, timeProvider: clock);
+      var service = new PasetoTokenService(SharedSymmetric32, SharedAsymmetric, timeProvider: clock);
       var assertion = Encoding.UTF8.GetBytes("tenant:acme|channel:api");
 
       var issued = service.Issue(new PasetoIssueRequest
@@ -446,7 +447,7 @@ public sealed class JwtAndPasetoMatrixTests
    public async Task PasetoValidateRejectsMalformedTokensAndUnsupportedHeaders(string rawToken, TokenErrorCode expectedCode)
    {
       var clock = new DeterministicTestClock(BaseTime);
-      var service = new PasetoTokenService(SharedSymmetric64, SharedAsymmetric, timeProvider: clock);
+      var service = new PasetoTokenService(SharedSymmetric32, SharedAsymmetric, timeProvider: clock);
       var res = service.Validate(rawToken.AsSpan());
 
       await Assert.That(res.Failed).IsTrue();
@@ -466,13 +467,13 @@ public sealed class JwtAndPasetoMatrixTests
       TokenErrorCode expectedCode)
    {
       var clock = new DeterministicTestClock(BaseTime);
-      var service = new PasetoTokenService(SharedSymmetric64, timeProvider: clock);
+      var service = new PasetoTokenService(SharedSymmetric32, timeProvider: clock);
 
       var token = service.Issue(new PasetoIssueRequest
       {
          Version = PasetoVersion.V4,
          Purpose = PasetoPurpose.Local,
-         KeyId = "sym64",
+         KeyId = "sym32",
          Subject = "u1",
          Issuer = "https://iss.test",
          Audience = "aud",
@@ -504,13 +505,13 @@ public sealed class JwtAndPasetoMatrixTests
    {
       var clock = new DeterministicTestClock(BaseTime);
       var revocations = new InMemoryTokenRevocationProvider(clock);
-      var service = new PasetoTokenService(SharedSymmetric64, revocationProvider: revocations, timeProvider: clock);
+      var service = new PasetoTokenService(SharedSymmetric32, revocationProvider: revocations, timeProvider: clock);
 
       var token = service.Issue(new PasetoIssueRequest
       {
          Version = PasetoVersion.V4,
          Purpose = PasetoPurpose.Local,
-         KeyId = "sym64",
+         KeyId = "sym32",
          Subject = "u1",
          TokenId = "p-jti-1",
          Lifetime = TimeSpan.FromSeconds(600)
@@ -579,6 +580,20 @@ public sealed class JwtAndPasetoMatrixTests
       }
 
       provider.AddOrRotateKey("sym64", keyBytes, makeActive: true);
+      return provider;
+   }
+
+   private static InMemorySymmetricTokenKeyProvider CreateSharedSymmetric32()
+   {
+      var provider = new InMemorySymmetricTokenKeyProvider(new DeterministicTestClock(BaseTime));
+      var keyBytes = new byte[32];
+
+      for (var i = 0; i < keyBytes.Length; i++)
+      {
+         keyBytes[i] = (byte)((i * 31 + 11) & 0xFF);
+      }
+
+      provider.AddOrRotateKey("sym32", keyBytes, makeActive: true);
       return provider;
    }
 

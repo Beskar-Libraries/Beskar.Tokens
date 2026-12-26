@@ -578,4 +578,91 @@ public sealed class PermissionSetGeneratorHardeningTests
       await Assert.That(runResult.GeneratedTrees.Length).IsEqualTo(1);
       await Assert.That(diagText).IsEqualTo(string.Empty);
    }
+
+   [Test]
+   public async Task CompileTimeRoleDeniesSuppressImpliedPermissionsOfDeniedGrants()
+   {
+      const string source = """
+         using Beskar.Permissions.Contracts.Attributes;
+
+         namespace SampleApp;
+
+         [PermissionSet]
+         [PermissionRole("Base", "orders:delete")]
+         [PermissionRole("Restricted", Inherits = ["Base"], Denies = ["orders:delete"])]
+         [PermissionRole("SingleRole", "orders:delete", "billing:read", Denies = ["orders:delete"])]
+         public enum ImplicationDenyPerm
+         {
+            [Permission("orders:read")]
+            OrdersRead = 0,
+            [Permission("orders:write", Implies = ["orders:read"])]
+            OrdersWrite = 1,
+            [Permission("orders:delete", Implies = ["orders:write"])]
+            OrdersDelete = 2,
+            [Permission("billing:read")]
+            BillingRead = 3
+         }
+         """;
+
+      var (runResult, outputCompilation, diagnostics) = GeneratorTestHarness.Run(source);
+      var errorsAndWarnings = diagnostics.Where(static d => d.Severity is DiagnosticSeverity.Error or DiagnosticSeverity.Warning).ToList();
+      var diagText = string.Join(" | ", errorsAndWarnings.Select(static d => $"{d.Id}: {d.GetMessage()}"));
+
+      await Assert.That(runResult.GeneratedTrees.Length).IsEqualTo(1);
+      await Assert.That(diagText).IsEqualTo(string.Empty);
+
+      using var peStream = new MemoryStream();
+      var emitResult = outputCompilation.Emit(peStream);
+      await Assert.That(emitResult.Success).IsTrue();
+
+      peStream.Position = 0;
+      var loadContext = new AssemblyLoadContext("ImplicationDenyContext", isCollectible: true);
+
+      try
+      {
+         var assembly = loadContext.LoadFromStream(peStream);
+         var maskType = assembly.GetType("SampleApp.ImplicationDenyPermMask", throwOnError: true)!;
+         var emptyVal = maskType.GetProperty("Empty", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
+         var billingReadVal = maskType.GetProperty("BillingRead", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
+         var baseRole = maskType.GetProperty("RoleBase", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
+         var restrictedRole = maskType.GetProperty("RoleRestricted", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
+         var singleRole = maskType.GetProperty("RoleSingleRole", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
+
+         var baseCount = (int)maskType.GetProperty("Count")!.GetValue(baseRole)!;
+         await Assert.That(baseCount).IsEqualTo(3);
+         await Assert.That(restrictedRole).IsEqualTo(emptyVal);
+         await Assert.That(singleRole).IsEqualTo(billingReadVal);
+      }
+      finally
+      {
+         loadContext.Unload();
+      }
+   }
+
+   [Test]
+   public async Task ContextualKeywordsLikeExtensionAndRecordEmitInvalidMaskTypeNameDiagnostic()
+   {
+      string[] contextualKeywords = ["extension", "record", "partial", "required"];
+
+      for (var i = 0; i < contextualKeywords.Length; i++)
+      {
+         var kw = contextualKeywords[i];
+         var source = $$"""
+            using Beskar.Permissions.Contracts.Attributes;
+
+            namespace SampleApp;
+
+            [PermissionSet(MaskTypeName = "{{kw}}")]
+            public enum CtxKeywordPerm{{i}}
+            {
+               [Permission("items:read")]
+               Read = 0
+            }
+            """;
+
+         var (runResult, _, _) = GeneratorTestHarness.Run(source);
+         await Assert.That(runResult.Diagnostics.Any(static d => d.Id == "BP0010")).IsTrue();
+         await Assert.That(runResult.GeneratedTrees.Length).IsEqualTo(0);
+      }
+   }
 }

@@ -12,6 +12,7 @@ using Beskar.Tokens.Audit.Sinks;
 using Beskar.Tokens.Contracts.Enums;
 using Beskar.Tokens.Contracts.Interfaces;
 using Beskar.Tokens.Contracts.Models;
+using Beskar.Tokens.Tests.Fixtures;
 using Microsoft.Extensions.DependencyInjection;
 using TUnit.Assertions;
 using TUnit.Assertions.Extensions;
@@ -189,9 +190,73 @@ public sealed class AuditAdapterComprehensiveTests
       await Assert.That(entries[0].ActorId).IsEqualTo("anonymous");
       var targetId = entries[0].TargetId;
       await Assert.That(targetId).IsNotNull();
-      await Assert.That(targetId!.Length).IsLessThanOrEqualTo(128);
-      await Assert.That(char.IsHighSurrogate(targetId[^1])).IsFalse();
+      await Assert.That(targetId).IsEqualTo(new string('a', 127));
       await Assert.That(entries[0].Severity).IsEqualTo(AuditSeverity.Warning);
+   }
+
+   [Test]
+   public async Task AuditSinkHandlesLargeDrainTimeoutSingleShutdownWaitAndNoSpuriousDropsOnDispose()
+   {
+      var services = new ServiceCollection();
+      services.AddBeskarAudit(static o => o.HashChainMode = AuditHashChainMode.InRecorder).AddInMemorySink();
+      await using var auditProvider = services.BuildServiceProvider();
+      var recorder = auditProvider.GetRequiredService<IAuditRecorder>();
+
+      var droppedCallbacks = 0;
+
+      using var largeTimeoutSink = new BeskarTokensAuditSink(recorder, new TokenAuditOptions
+      {
+         ShutdownDrainTimeout = TimeSpan.FromDays(30),
+         OnTokenEventDropped = _ => Interlocked.Increment(ref droppedCallbacks)
+      });
+
+      largeTimeoutSink.Dispose();
+      largeTimeoutSink.Record(new TokenAuditEvent(
+         BaseTime,
+         TokenAuditAction.JwtValidationFailed,
+         TokenFormat.Jwt,
+         "u1",
+         "acme",
+         null,
+         null,
+         false,
+         TokenErrorCode.InvalidSignature));
+
+      await Assert.That(largeTimeoutSink.TotalDropped).IsEqualTo(0L);
+      await Assert.That(Volatile.Read(ref droppedCallbacks)).IsEqualTo(0);
+
+      var blockingSink = new NonCancellableBlockingAuditSink();
+      var stalledServices = new ServiceCollection();
+      stalledServices.AddBeskarAudit(static o => o.HashChainMode = AuditHashChainMode.InRecorder);
+      stalledServices.AddSingleton<IAuditSink>(blockingSink);
+      stalledServices.AddBeskarTokensAudit(new TokenAuditOptions
+      {
+         ShutdownDrainTimeout = TimeSpan.FromMilliseconds(50)
+      });
+
+      var stalledProvider = stalledServices.BuildServiceProvider();
+      var stalledSink = stalledProvider.GetRequiredService<BeskarTokensAuditSink>();
+      _ = stalledProvider.GetRequiredService<ITokenAuditSink>();
+      _ = stalledProvider.GetRequiredService<IPermissionAuditObserver>();
+
+      stalledSink.Record(new TokenAuditEvent(
+         BaseTime,
+         TokenAuditAction.JwtValidationFailed,
+         TokenFormat.Jwt,
+         "u1",
+         "acme",
+         null,
+         null,
+         false,
+         TokenErrorCode.InvalidSignature));
+
+      await blockingSink.WaitUntilEnteredAsync(TimeSpan.FromSeconds(5));
+
+      await stalledSink.DisposeAsync();
+      await stalledSink.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromMilliseconds(250));
+      await stalledProvider.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromMilliseconds(250));
+      blockingSink.Release();
+      await blockingSink.WaitUntilExitedAsync(TimeSpan.FromSeconds(5));
    }
 
    [Test]

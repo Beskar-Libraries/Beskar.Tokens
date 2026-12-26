@@ -42,6 +42,31 @@ public sealed class InMemoryPasswordPepperProvider : IPasswordPepperProvider, ID
 
    /// <summary>Registers a versioned pepper key copy and optionally promotes it as the active hashing pepper.</summary>
    public void AddKey(string keyId, ReadOnlySpan<byte> keyMaterial, bool makeActive = true)
+      => AddKeyCore(keyId, keyMaterial, makeActive, allowOverwrite: true);
+
+   /// <summary>Generates and activates a new random pepper key while retaining older keys for verification and automatic rehash.</summary>
+   public string Rotate(string newKeyId, int keySizeBytes = 32)
+   {
+      if (keySizeBytes is < 16 or > 64)
+      {
+         throw new ArgumentOutOfRangeException(nameof(keySizeBytes), "Pepper key length must be between 16 and 64 bytes.");
+      }
+
+      Span<byte> key = stackalloc byte[keySizeBytes];
+
+      try
+      {
+         RandomNumberGenerator.Fill(key);
+         AddKeyCore(newKeyId, key, makeActive: true, allowOverwrite: false);
+         return newKeyId;
+      }
+      finally
+      {
+         CryptographicOperations.ZeroMemory(key);
+      }
+   }
+
+   private void AddKeyCore(string keyId, ReadOnlySpan<byte> keyMaterial, bool makeActive, bool allowOverwrite)
    {
       ValidateKeyId(keyId);
 
@@ -66,6 +91,11 @@ public sealed class InMemoryPasswordPepperProvider : IPasswordPepperProvider, ID
                   throw new InvalidOperationException($"Revoked pepper key identifier '{keyId}' cannot be reused.");
                }
 
+               if (!allowOverwrite)
+               {
+                  throw new InvalidOperationException($"Pepper key identifier '{keyId}' already exists and cannot be overwritten by rotation.");
+               }
+
                CryptographicOperations.ZeroMemory(existing.KeyBytes);
             }
 
@@ -84,28 +114,6 @@ public sealed class InMemoryPasswordPepperProvider : IPasswordPepperProvider, ID
          {
             CryptographicOperations.ZeroMemory(copy);
          }
-      }
-   }
-
-   /// <summary>Generates and activates a new random pepper key while retaining older keys for verification and automatic rehash.</summary>
-   public string Rotate(string newKeyId, int keySizeBytes = 32)
-   {
-      if (keySizeBytes is < 16 or > 64)
-      {
-         throw new ArgumentOutOfRangeException(nameof(keySizeBytes), "Pepper key length must be between 16 and 64 bytes.");
-      }
-
-      Span<byte> key = stackalloc byte[keySizeBytes];
-
-      try
-      {
-         RandomNumberGenerator.Fill(key);
-         AddKey(newKeyId, key, makeActive: true);
-         return newKeyId;
-      }
-      finally
-      {
-         CryptographicOperations.ZeroMemory(key);
       }
    }
 

@@ -51,7 +51,29 @@ public sealed class Ed25519Provider : IEd25519Provider
    /// <inheritdoc />
    public void Sign(
       ReadOnlySpan<byte> seed32,
+      ReadOnlySpan<byte> message,
+      Span<byte> signature64)
+      => SignCore(seed32, expectedPublicKey32: default, verifyExpectedPublicKey: false, message, signature64);
+
+   /// <inheritdoc />
+   public void Sign(
+      ReadOnlySpan<byte> seed32,
       ReadOnlySpan<byte> publicKey32,
+      ReadOnlySpan<byte> message,
+      Span<byte> signature64)
+   {
+      if (publicKey32.Length != 32)
+      {
+         throw new ArgumentException("Ed25519 public key must be exactly 32 bytes.", nameof(publicKey32));
+      }
+
+      SignCore(seed32, publicKey32, verifyExpectedPublicKey: true, message, signature64);
+   }
+
+   private static void SignCore(
+      ReadOnlySpan<byte> seed32,
+      ReadOnlySpan<byte> expectedPublicKey32,
+      bool verifyExpectedPublicKey,
       ReadOnlySpan<byte> message,
       Span<byte> signature64)
    {
@@ -60,17 +82,13 @@ public sealed class Ed25519Provider : IEd25519Provider
          throw new ArgumentException("Ed25519 private seed must be exactly 32 bytes.", nameof(seed32));
       }
 
-      if (publicKey32.Length != 32)
-      {
-         throw new ArgumentException("Ed25519 public key must be exactly 32 bytes.", nameof(publicKey32));
-      }
-
       if (signature64.Length < 64)
       {
          throw new ArgumentException("Signature destination must be at least 64 bytes.", nameof(signature64));
       }
 
       Span<byte> az = stackalloc byte[64];
+      Span<byte> derivedPublicKey = stackalloc byte[32];
       Span<byte> rHash = stackalloc byte[64];
       Span<byte> rScalar = stackalloc byte[32];
       Span<byte> kHash = stackalloc byte[64];
@@ -81,6 +99,14 @@ public sealed class Ed25519Provider : IEd25519Provider
       {
          SHA512.HashData(seed32, az);
          ClampScalar(az[..32]);
+
+         var pubPoint = EdwardsPoint25519.ScalarMultiplyConstantTime(EdwardsPoint25519.BasePoint, az[..32]);
+         pubPoint.Encode(derivedPublicKey);
+
+         if (verifyExpectedPublicKey && !CryptographicOperations.FixedTimeEquals(derivedPublicKey, expectedPublicKey32))
+         {
+            throw new ArgumentException("Ed25519 public key does not match the provided private seed.", nameof(expectedPublicKey32));
+         }
 
          using (var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA512))
          {
@@ -97,7 +123,7 @@ public sealed class Ed25519Provider : IEd25519Provider
          using (var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA512))
          {
             hasher.AppendData(rEncoded);
-            hasher.AppendData(publicKey32);
+            hasher.AppendData(derivedPublicKey);
             hasher.AppendData(message);
             hasher.GetHashAndReset(kHash);
          }
@@ -110,6 +136,7 @@ public sealed class Ed25519Provider : IEd25519Provider
       finally
       {
          CryptographicOperations.ZeroMemory(az);
+         CryptographicOperations.ZeroMemory(derivedPublicKey);
          CryptographicOperations.ZeroMemory(rHash);
          CryptographicOperations.ZeroMemory(rScalar);
          CryptographicOperations.ZeroMemory(kHash);

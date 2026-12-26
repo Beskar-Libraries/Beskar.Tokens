@@ -31,6 +31,9 @@ public sealed class JwtValidationOptions
    /// <summary>Gets or sets whether a non-empty <c>jti</c> claim is mandatory.</summary>
    public bool RequireTokenId { get; init; }
 
+   /// <summary>Gets or sets whether a non-empty <c>kid</c> header is mandatory (disabling keyless ring fallback).</summary>
+   public bool RequireKeyId { get; init; }
+
    /// <summary>Gets or sets maximum allowed clock skew when validating <c>exp</c>, <c>nbf</c>, and <c>iat</c> (defaults to 30 seconds).</summary>
    public TimeSpan ClockSkew { get; init; } = TimeSpan.FromSeconds(30);
 

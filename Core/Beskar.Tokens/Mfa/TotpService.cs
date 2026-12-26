@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using Beskar.Memory.Results;
@@ -206,7 +207,7 @@ public sealed class TotpService : ITotpService
 
       if (!TryNormalizeDigits(code, opts.Digits, normalizedChars))
       {
-         normalizedChars.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(normalizedChars));
          var lockedOut = RecordFailureIfConfigured(subjectKey, opts, now);
          var err = lockedOut
             ? TokenError.Create(TokenErrorCode.LockedOut, "MFA verification locked out after exceeding maximum failed attempts.")
@@ -302,6 +303,8 @@ public sealed class TotpService : ITotpService
                EmitAudit(now, TokenAuditAction.TotpVerificationFailed, TokenFormat.Totp, subjectKey, succeeded: false, err.Code, err.Message);
                return new(err);
             }
+
+            _replayStore.TryResetFailuresIfNotLockedOut(subjectKey, now);
          }
          else if (!string.IsNullOrWhiteSpace(subjectKey) && _replayStore is not null)
          {
@@ -318,9 +321,9 @@ public sealed class TotpService : ITotpService
       }
       finally
       {
-         normalizedChars.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(normalizedChars));
          CryptographicOperations.ZeroMemory(candidateAscii);
-         computedChars.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(computedChars));
          CryptographicOperations.ZeroMemory(computedAscii);
       }
    }
@@ -396,7 +399,7 @@ public sealed class TotpService : ITotpService
 
       if (!TryNormalizeDigits(code, opts.Digits, normalizedChars))
       {
-         normalizedChars.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(normalizedChars));
          var lockedOut = RecordFailureIfConfigured(subjectKey, opts, now);
          var err = lockedOut
             ? TokenError.Create(TokenErrorCode.LockedOut, "MFA verification locked out after exceeding maximum failed attempts.")
@@ -481,9 +484,9 @@ public sealed class TotpService : ITotpService
       }
       finally
       {
-         normalizedChars.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(normalizedChars));
          CryptographicOperations.ZeroMemory(candidateAscii);
-         computedChars.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(computedChars));
          CryptographicOperations.ZeroMemory(computedAscii);
       }
    }
@@ -553,8 +556,8 @@ public sealed class TotpService : ITotpService
       }
       finally
       {
-         rawChars.Clear();
-         formattedChars.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(rawChars));
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(formattedChars));
          CryptographicOperations.ZeroMemory(randomBytes);
          CryptographicOperations.ZeroMemory(pepperBuf);
       }
@@ -581,7 +584,7 @@ public sealed class TotpService : ITotpService
 
       if (!TryNormalizeRecoveryCode(candidateCode, normalized, out var normLen))
       {
-         normalized.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(normalized));
          var lockedOut = RecordFailureIfConfigured(subjectKey, _defaultOptions, now);
          var err = lockedOut
             ? TokenError.Create(TokenErrorCode.LockedOut, "MFA recovery verification locked out after exceeding maximum failed attempts.")
@@ -753,7 +756,7 @@ public sealed class TotpService : ITotpService
       }
       finally
       {
-         normalized.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(normalized));
          CryptographicOperations.ZeroMemory(pepperBuf);
          CryptographicOperations.ZeroMemory(candidateHash);
       }

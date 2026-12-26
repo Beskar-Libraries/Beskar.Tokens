@@ -655,4 +655,25 @@ public sealed class CorePermissionsHardeningTests
       await Assert.That(observer.Events[0].IsAllowed).IsFalse();
       await Assert.That(observer.Events[0].DenyReason).IsEqualTo(PermissionDenyReason.ConditionFailed);
    }
+
+   [Test]
+   public async Task InMemoryMfaElevationStorePrunesSaturatedTenantWithoutEvictingHealthyTenants()
+   {
+      var clock = new PermissionsTestClock(new DateTimeOffset(2026, 8, 1, 12, 0, 0, TimeSpan.Zero));
+      var store = new InMemoryMfaElevationStore(clock, maxEntries: 128, maxEntriesPerTenant: 2);
+
+      await store.GrantElevationAsync("u:healthy", TimeSpan.FromMinutes(30), tenantId: "tenant-healthy");
+      await store.GrantElevationAsync("u:hot-1", TimeSpan.FromMinutes(2), tenantId: "tenant-hot");
+      await store.GrantElevationAsync("u:hot-2", TimeSpan.FromMinutes(2), tenantId: "tenant-hot");
+
+      clock.Advance(TimeSpan.FromMinutes(3));
+
+      await store.GrantElevationAsync("u:hot-3", TimeSpan.FromMinutes(10), tenantId: "tenant-hot");
+      await store.GrantElevationAsync("u:hot-4", TimeSpan.FromMinutes(10), tenantId: "tenant-hot");
+
+      await Assert.That(await store.GetActiveElevationAsync("u:healthy", "tenant-healthy")).IsNotNull();
+      await Assert.That(await store.GetActiveElevationAsync("u:hot-1", "tenant-hot")).IsNull();
+      await Assert.That(await store.GetActiveElevationAsync("u:hot-3", "tenant-hot")).IsNotNull();
+      await Assert.That(await store.GetActiveElevationAsync("u:hot-4", "tenant-hot")).IsNotNull();
+   }
 }

@@ -609,6 +609,39 @@ public sealed class CryptoAndCodecComprehensiveTests
    }
 
    [Test]
+   public async Task Ed25519ProviderRejectsMismatchedPublicKeyAndSupportsSeedOnlySigning()
+   {
+      var seedA = CreateDeterministicBytes(32, seed: 41);
+      var seedB = CreateDeterministicBytes(32, seed: 42);
+      var pubA = new byte[32];
+      var pubB = new byte[32];
+      Ed25519Provider.Instance.DerivePublicKey(seedA, pubA);
+      Ed25519Provider.Instance.DerivePublicKey(seedB, pubB);
+
+      var mismatchedThrew = false;
+      var sig = new byte[64];
+
+      try
+      {
+         Ed25519Provider.Instance.Sign(seedA, pubB, "payload"u8, sig);
+      }
+      catch (ArgumentException)
+      {
+         mismatchedThrew = true;
+      }
+
+      await Assert.That(mismatchedThrew).IsTrue();
+
+      var sigFromSeedOnly = new byte[64];
+      var sigFromVerifiedPub = new byte[64];
+      Ed25519Provider.Instance.Sign(seedA, "payload"u8, sigFromSeedOnly);
+      Ed25519Provider.Instance.Sign(seedA, pubA, "payload"u8, sigFromVerifiedPub);
+
+      await Assert.That(sigFromSeedOnly.SequenceEqual(sigFromVerifiedPub)).IsTrue();
+      await Assert.That(Ed25519Provider.Instance.Verify(pubA, "payload"u8, sigFromSeedOnly)).IsTrue();
+   }
+
+   [Test]
    public async Task ZeroingPooledBufferWriterGrowsCleanlyAndThrowsAfterDispose()
    {
       var writer = new ZeroingPooledBufferWriter(initialCapacity: 64);

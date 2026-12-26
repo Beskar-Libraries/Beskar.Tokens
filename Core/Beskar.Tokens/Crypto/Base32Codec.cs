@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
 namespace Beskar.Tokens.Crypto;
@@ -77,7 +78,7 @@ public static class Base32Codec
       }
       finally
       {
-         buf.Clear();
+         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(buf));
       }
    }
 

@@ -300,25 +300,23 @@ public sealed class Argon2idPasswordHasher : IPasswordHasher
    /// <inheritdoc />
    public void VerifyDummy(ReadOnlySpan<char> password)
    {
+      if (password.IsEmpty)
+      {
+         return;
+      }
+
+      if (!TryEncodePasswordUtf8(password, out var passwordRent, out var passwordLen, out _))
+      {
+         return;
+      }
+
       Span<byte> dummyHash = stackalloc byte[64];
       Span<byte> rawPepper = stackalloc byte[64];
       Span<byte> derivedPepper = stackalloc byte[32];
-      byte[]? passwordRent = null;
-      var passwordLen = 0;
 
       try
       {
-         ReadOnlySpan<byte> pwSpan;
-
-         if (!password.IsEmpty && TryEncodePasswordUtf8(password, out passwordRent, out passwordLen, out _))
-         {
-            pwSpan = passwordRent.AsSpan(0, passwordLen);
-         }
-         else
-         {
-            pwSpan = "beskar-dummy-timing-guard"u8;
-         }
-
+         var pwSpan = passwordRent.AsSpan(0, passwordLen);
          var hasPepper = false;
 
          if (_options.UsePepper && _pepperProvider is not null)
@@ -350,11 +348,7 @@ public sealed class Argon2idPasswordHasher : IPasswordHasher
          CryptographicOperations.ZeroMemory(dummyHash);
          CryptographicOperations.ZeroMemory(rawPepper);
          CryptographicOperations.ZeroMemory(derivedPepper);
-
-         if (passwordRent is not null)
-         {
-            ZeroAndReturn(passwordRent, passwordLen);
-         }
+         ZeroAndReturn(passwordRent, passwordLen);
       }
    }
 
@@ -474,7 +468,15 @@ public sealed class Argon2idPasswordHasher : IPasswordHasher
 
       if (_options.NormalizeUnicode && !IsAsciiOnly(password))
       {
-         normalizedSpan = new string(password).Normalize(NormalizationForm.FormC).AsSpan();
+         try
+         {
+            normalizedSpan = new string(password).Normalize(NormalizationForm.FormC).AsSpan();
+         }
+         catch (ArgumentException)
+         {
+            error = TokenError.InvalidArgument("Password contains Unicode characters that cannot be normalized.");
+            return false;
+         }
       }
 
       var utf8Count = Encoding.UTF8.GetByteCount(normalizedSpan);

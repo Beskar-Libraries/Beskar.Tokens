@@ -82,6 +82,11 @@ public sealed class InMemoryMfaReplayStore : IMfaReplayStore
       var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
       var expTicks = expiresAtUtc.UtcTicks;
 
+      if (expTicks <= nowTicks)
+      {
+         return false;
+      }
+
       lock (_gate)
       {
          if (_failClosedOnActiveEviction && nowTicks < _activeEvictionWatermarkTicks)
@@ -132,6 +137,7 @@ public sealed class InMemoryMfaReplayStore : IMfaReplayStore
          state.LastTimeStepExpiresAtTicks = Math.Max(state.LastTimeStepExpiresAtTicks, expTicks);
          state.ExpiresAtTicks = Math.Max(state.ExpiresAtTicks, expTicks);
          state.FailedAttempts = 0;
+         state.FailureWindowExpiresAtTicks = 0;
          state.LockoutUntilTicks = 0;
          return true;
       }
@@ -170,10 +176,12 @@ public sealed class InMemoryMfaReplayStore : IMfaReplayStore
             _states[subjectKey] = state;
          }
 
-         if (state.LockoutUntilTicks > 0 && state.LockoutUntilTicks <= nowTicks)
+         if ((state.LockoutUntilTicks > 0 && state.LockoutUntilTicks <= nowTicks)
+            || (state.LockoutUntilTicks == 0 && state.FailureWindowExpiresAtTicks > 0 && state.FailureWindowExpiresAtTicks <= nowTicks))
          {
             state.LockoutUntilTicks = 0;
             state.FailedAttempts = 0;
+            state.FailureWindowExpiresAtTicks = 0;
          }
 
          state.FailedAttempts++;
@@ -182,7 +190,8 @@ public sealed class InMemoryMfaReplayStore : IMfaReplayStore
          var expiry = retentionDuration > DateTimeOffset.MaxValue - nowUtc
             ? DateTimeOffset.MaxValue.UtcTicks
             : nowUtc.Add(retentionDuration).UtcTicks;
-         state.ExpiresAtTicks = Math.Max(state.ExpiresAtTicks, expiry);
+         state.FailureWindowExpiresAtTicks = expiry;
+         state.ExpiresAtTicks = Math.Max(state.LastTimeStepExpiresAtTicks, expiry);
 
          if (maxFailedAttempts > 0 && lockoutDuration > TimeSpan.Zero && state.FailedAttempts >= maxFailedAttempts)
          {
@@ -211,6 +220,7 @@ public sealed class InMemoryMfaReplayStore : IMfaReplayStore
          if (_states.TryGetValue(subjectKey, out var state) && state.LockoutUntilTicks <= nowTicks)
          {
             state.FailedAttempts = 0;
+            state.FailureWindowExpiresAtTicks = 0;
             state.LockoutUntilTicks = 0;
          }
       }
@@ -241,6 +251,7 @@ public sealed class InMemoryMfaReplayStore : IMfaReplayStore
             }
 
             state.FailedAttempts = 0;
+            state.FailureWindowExpiresAtTicks = 0;
             state.LockoutUntilTicks = 0;
          }
 
@@ -298,6 +309,8 @@ public sealed class InMemoryMfaReplayStore : IMfaReplayStore
       public long LastTimeStepExpiresAtTicks { get; set; }
 
       public int FailedAttempts { get; set; }
+
+      public long FailureWindowExpiresAtTicks { get; set; }
 
       public long LockoutUntilTicks { get; set; }
 

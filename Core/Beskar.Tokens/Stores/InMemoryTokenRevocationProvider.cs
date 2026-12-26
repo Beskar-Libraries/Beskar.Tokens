@@ -8,12 +8,15 @@ namespace Beskar.Tokens.Stores;
 /// </summary>
 public sealed class InMemoryTokenRevocationProvider : ITokenRevocationProvider
 {
+   private static readonly TimeSpan DefaultClockSkewGrace = TimeSpan.FromSeconds(30);
+
    private readonly ConcurrentDictionary<string, long> _revokedTicks = new(StringComparer.Ordinal);
    private readonly Lock _pruneLock = new();
    private readonly TimeProvider _timeProvider;
    private readonly int _maxEntries;
    private readonly int _pruneThreshold;
    private readonly bool _failClosedOnActiveEviction;
+   private readonly long _clockSkewGraceTicks;
 
    private int _opsSincePrune;
    private int _pruning;
@@ -26,12 +29,15 @@ public sealed class InMemoryTokenRevocationProvider : ITokenRevocationProvider
       TimeProvider? timeProvider = null,
       int maxEntries = 100_000,
       int pruneThreshold = 1024,
-      bool failClosedOnActiveEviction = true)
+      bool failClosedOnActiveEviction = true,
+      TimeSpan? clockSkewGrace = null)
    {
       _timeProvider = timeProvider ?? TimeProvider.System;
       _maxEntries = Math.Max(64, maxEntries);
       _pruneThreshold = Math.Max(64, pruneThreshold);
       _failClosedOnActiveEviction = failClosedOnActiveEviction;
+      var effectiveGrace = clockSkewGrace ?? DefaultClockSkewGrace;
+      _clockSkewGraceTicks = effectiveGrace > TimeSpan.Zero ? effectiveGrace.Ticks : 0L;
    }
 
    /// <summary>Gets the current approximate number of tracked revoked token identifiers.</summary>
@@ -59,7 +65,10 @@ public sealed class InMemoryTokenRevocationProvider : ITokenRevocationProvider
       }
 
       var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
-      var expTicks = expiresAtUtc.UtcTicks;
+      var rawExpTicks = expiresAtUtc.UtcTicks;
+      var expTicks = _clockSkewGraceTicks > 0 && rawExpTicks > DateTimeOffset.MaxValue.UtcTicks - _clockSkewGraceTicks
+         ? DateTimeOffset.MaxValue.UtcTicks
+         : rawExpTicks + _clockSkewGraceTicks;
 
       if (expTicks <= nowTicks)
       {
