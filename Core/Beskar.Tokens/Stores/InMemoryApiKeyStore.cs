@@ -116,6 +116,52 @@ public sealed class InMemoryApiKeyStore : IApiKeyStore
    }
 
    /// <inheritdoc />
+   public ValueTask<VoidResult<TokenError>> TryTransitionStatusAsync(
+      string publicId,
+      ApiKeyStatus expectedStatus,
+      ApiKeyStatus newStatus,
+      DateTimeOffset? newExpiresAtUtc,
+      DateTimeOffset? revokedAtUtc,
+      CancellationToken ct = default)
+   {
+      ct.ThrowIfCancellationRequested();
+
+      if (string.IsNullOrEmpty(publicId))
+      {
+         return ValueTask.FromResult(new VoidResult<TokenError>(TokenError.InvalidArgument("PublicId must not be empty.")));
+      }
+
+      lock (_gate)
+      {
+         if (!_records.TryGetValue(publicId, out var existing))
+         {
+            return ValueTask.FromResult(new VoidResult<TokenError>(TokenError.KeyNotFound(publicId)));
+         }
+
+         if (existing.Status == ApiKeyStatus.Revoked || existing.RevokedAtUtc.HasValue)
+         {
+            return ValueTask.FromResult(new VoidResult<TokenError>(
+               TokenError.Revoked("Cannot transition a revoked API key.")));
+         }
+
+         if (existing.Status != expectedStatus)
+         {
+            return ValueTask.FromResult(new VoidResult<TokenError>(
+               TokenError.InvalidArgument("API key status does not match the expected state for this transition.")));
+         }
+
+         _records[publicId] = existing with
+         {
+            Status = newStatus,
+            ExpiresAtUtc = newExpiresAtUtc,
+            RevokedAtUtc = revokedAtUtc ?? existing.RevokedAtUtc
+         };
+
+         return ValueTask.FromResult(new VoidResult<TokenError>());
+      }
+   }
+
+   /// <inheritdoc />
    public ValueTask<bool> TouchLastUsedAsync(string publicId, DateTimeOffset lastUsedAtUtc, CancellationToken ct = default)
    {
       ct.ThrowIfCancellationRequested();

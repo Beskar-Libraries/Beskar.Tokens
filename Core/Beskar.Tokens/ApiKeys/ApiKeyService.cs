@@ -63,6 +63,23 @@ public sealed class ApiKeyService : IApiKeyService
       {
          throw new ArgumentOutOfRangeException(nameof(options), "SecretLength must be between 16 and 96.");
       }
+
+      if (_options.DefaultRevocationLifetime <= TimeSpan.Zero)
+      {
+         throw new ArgumentOutOfRangeException(nameof(options), "DefaultRevocationLifetime must be positive.");
+      }
+
+      if (_options.LastUsedUpdateInterval < TimeSpan.Zero)
+      {
+         throw new ArgumentOutOfRangeException(nameof(options), "LastUsedUpdateInterval cannot be negative.");
+      }
+
+      var minRequiredKeyLength = _options.DefaultPrefix.Length + 1 + 4 + 1 + _options.PublicIdLength + 1 + _options.SecretLength + ApiKeyParser.ChecksumLength;
+
+      if (_options.MaxKeyLength < minRequiredKeyLength)
+      {
+         throw new ArgumentOutOfRangeException(nameof(options), $"MaxKeyLength must be at least {minRequiredKeyLength}.");
+      }
    }
 
    /// <inheritdoc />
@@ -175,13 +192,6 @@ public sealed class ApiKeyService : IApiKeyService
          return new(parseError);
       }
 
-      if (_revocationProvider is not null && _revocationProvider.IsRevoked(publicId.AsSpan()))
-      {
-         var err = TokenError.Revoked("API key has been revoked.");
-         EmitAudit(now, TokenAuditAction.ApiKeyValidationFailed, null, null, publicId, null, succeeded: false, err.Code, err.Message);
-         return new(err);
-      }
-
       var record = await _store.FindByPublicIdAsync(publicId, ct).ConfigureAwait(false);
 
       if (record is null)
@@ -208,7 +218,9 @@ public sealed class ApiKeyService : IApiKeyService
          return new(err);
       }
 
-      if (record.Status == ApiKeyStatus.Revoked || record.RevokedAtUtc.HasValue)
+      if (record.Status == ApiKeyStatus.Revoked
+         || record.RevokedAtUtc.HasValue
+         || (_revocationProvider is not null && _revocationProvider.IsRevoked(publicId.AsSpan())))
       {
          var err = TokenError.Revoked("API key has been revoked.");
          EmitAudit(now, TokenAuditAction.ApiKeyValidationFailed, record.OwnerId, record.TenantId, record.PublicId, record.PepperKeyId, succeeded: false, err.Code, err.Message);
@@ -331,9 +343,14 @@ public sealed class ApiKeyService : IApiKeyService
          return new(TokenError.InvalidArgument("API key is already in a rotation grace period and cannot be rotated again."));
       }
 
-      if (existing.ExpiresAtUtc.HasValue && existing.ExpiresAtUtc.Value <= now)
+      if (existing.Status == ApiKeyStatus.Expired || (existing.ExpiresAtUtc.HasValue && existing.ExpiresAtUtc.Value <= now))
       {
          return new(TokenError.Expired("Cannot rotate an expired API key."));
+      }
+
+      if (existing.Status != ApiKeyStatus.Active)
+      {
+         return new(TokenError.InvalidArgument("Only active API keys can be rotated."));
       }
 
       var minted = await MintAndStoreAsync(
@@ -358,62 +375,53 @@ public sealed class ApiKeyService : IApiKeyService
          return minted;
       }
 
-      ApiKeyRecord updatedOld;
+      ApiKeyStatus targetStatus;
+      DateTimeOffset? targetExpiry;
+      DateTimeOffset? targetRevokedAt;
 
       if (gracePeriod == TimeSpan.Zero)
       {
-         updatedOld = existing with
-         {
-            Status = ApiKeyStatus.Revoked,
-            RevokedAtUtc = now
-         };
+         targetStatus = ApiKeyStatus.Revoked;
+         targetExpiry = existing.ExpiresAtUtc;
+         targetRevokedAt = now;
       }
       else
       {
-         var graceExpiry = now.Add(gracePeriod);
-         var effectiveExpiry = existing.ExpiresAtUtc.HasValue && existing.ExpiresAtUtc.Value < graceExpiry
+         var graceExpiry = gracePeriod > DateTimeOffset.MaxValue - now ? DateTimeOffset.MaxValue : now.Add(gracePeriod);
+         targetStatus = ApiKeyStatus.Rotating;
+         targetExpiry = existing.ExpiresAtUtc.HasValue && existing.ExpiresAtUtc.Value < graceExpiry
             ? existing.ExpiresAtUtc.Value
             : graceExpiry;
-
-         updatedOld = existing with
-         {
-            Status = ApiKeyStatus.Rotating,
-            ExpiresAtUtc = effectiveExpiry
-         };
+         targetRevokedAt = null;
       }
 
-      var updateResult = await _store.UpdateAsync(updatedOld, ct).ConfigureAwait(false);
+      VoidResult<TokenError> updateResult;
+
+      try
+      {
+         updateResult = await _store.TryTransitionStatusAsync(
+            existing.PublicId,
+            ApiKeyStatus.Active,
+            targetStatus,
+            targetExpiry,
+            targetRevokedAt,
+            ct).ConfigureAwait(false);
+      }
+      catch
+      {
+         await RollbackMintedKeyAsync(minted.Success.Record, now).ConfigureAwait(false);
+         throw;
+      }
 
       if (updateResult.Failed)
       {
-         var rollbackRecord = minted.Success.Record with
-         {
-            Status = ApiKeyStatus.Revoked,
-            RevokedAtUtc = now
-         };
-
-         try
-         {
-            await _store.UpdateAsync(rollbackRecord, CancellationToken.None).ConfigureAwait(false);
-         }
-         catch
-         {
-            // ignored
-         }
-
-         var rollbackExpiry = rollbackRecord.ExpiresAtUtc.HasValue && rollbackRecord.ExpiresAtUtc.Value > now
-            ? rollbackRecord.ExpiresAtUtc.Value
-            : now.Add(_options.DefaultRevocationLifetime);
-         _revocationProvider?.Revoke(rollbackRecord.PublicId, rollbackExpiry);
+         await RollbackMintedKeyAsync(minted.Success.Record, now).ConfigureAwait(false);
          return new(updateResult.Error);
       }
 
       if (gracePeriod == TimeSpan.Zero)
       {
-         var revocationExpiry = existing.ExpiresAtUtc.HasValue && existing.ExpiresAtUtc.Value > now
-            ? existing.ExpiresAtUtc.Value
-            : now.Add(_options.DefaultRevocationLifetime);
-         _revocationProvider?.Revoke(existing.PublicId, revocationExpiry);
+         _revocationProvider?.Revoke(existing.PublicId, ComputeRevocationExpiry(existing.ExpiresAtUtc, now));
       }
 
       EmitAudit(now, TokenAuditAction.ApiKeyRotated, existing.OwnerId, existing.TenantId, minted.Success.Record.PublicId, minted.Success.Record.PepperKeyId, succeeded: true, detail: $"Rotated from {existing.PublicId}");
@@ -449,9 +457,7 @@ public sealed class ApiKeyService : IApiKeyService
          return updateResult;
       }
 
-      var revocationExpiry = existing.ExpiresAtUtc.HasValue && existing.ExpiresAtUtc.Value > now
-         ? existing.ExpiresAtUtc.Value
-         : now.Add(_options.DefaultRevocationLifetime);
+      var revocationExpiry = ComputeRevocationExpiry(existing.ExpiresAtUtc, now);
 
       _revocationProvider?.Revoke(existing.PublicId, revocationExpiry);
       EmitAudit(now, TokenAuditAction.ApiKeyRevoked, existing.OwnerId, existing.TenantId, existing.PublicId, existing.PepperKeyId, succeeded: true);
@@ -471,6 +477,7 @@ public sealed class ApiKeyService : IApiKeyService
 
       var records = await _store.ListByOwnerAsync(ownerId, tenantId, ct).ConfigureAwait(false);
       var count = 0;
+      TokenError? firstError = null;
 
       for (var i = 0; i < records.Count; i++)
       {
@@ -483,13 +490,50 @@ public sealed class ApiKeyService : IApiKeyService
 
          if (res.Failed)
          {
-            return new(res.Error);
+            if (res.Error.Code != TokenErrorCode.KeyNotFound && firstError is null)
+            {
+               firstError = res.Error;
+            }
+
+            continue;
          }
 
          count++;
       }
 
-      return new(count);
+      return firstError.HasValue ? new(firstError.Value) : new(count);
+   }
+
+   private async ValueTask RollbackMintedKeyAsync(ApiKeyRecord mintedRecord, DateTimeOffset now)
+   {
+      var rollbackRecord = mintedRecord with
+      {
+         Status = ApiKeyStatus.Revoked,
+         RevokedAtUtc = now
+      };
+
+      try
+      {
+         await _store.UpdateAsync(rollbackRecord, CancellationToken.None).ConfigureAwait(false);
+      }
+      catch
+      {
+         // ignored
+      }
+
+      _revocationProvider?.Revoke(rollbackRecord.PublicId, ComputeRevocationExpiry(rollbackRecord.ExpiresAtUtc, now));
+   }
+
+   private DateTimeOffset ComputeRevocationExpiry(DateTimeOffset? recordExpiresAtUtc, DateTimeOffset now)
+   {
+      if (recordExpiresAtUtc.HasValue && recordExpiresAtUtc.Value > now)
+      {
+         return recordExpiresAtUtc.Value;
+      }
+
+      return _options.DefaultRevocationLifetime > DateTimeOffset.MaxValue - now
+         ? DateTimeOffset.MaxValue
+         : now.Add(_options.DefaultRevocationLifetime);
    }
 
    private async ValueTask<Result<IssuedApiKey, TokenError>> MintAndStoreAsync(
@@ -574,6 +618,11 @@ public sealed class ApiKeyService : IApiKeyService
          if (pepperResult.Failed)
          {
             return new(pepperResult.Error);
+         }
+
+         if (pepperLen < 32 || pepperLen > MaxPepperKeyBytes || string.IsNullOrWhiteSpace(pepperKeyId))
+         {
+            return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, "API key pepper provider returned invalid key material or empty key identifier."));
          }
 
          Base62Codec.FillRandomBase62(publicIdChars);
@@ -668,7 +717,7 @@ public sealed class ApiKeyService : IApiKeyService
       if (request is not null)
       {
          if (!string.IsNullOrWhiteSpace(request.ExpectedPrefix)
-            && !parsed.Prefix.Equals(request.ExpectedPrefix.AsSpan().Trim(), StringComparison.Ordinal))
+            && !parsed.Prefix.Equals(request.ExpectedPrefix.AsSpan().Trim(), StringComparison.OrdinalIgnoreCase))
          {
             error = TokenError.Create(TokenErrorCode.PrefixMismatch, "API key prefix does not match expected prefix.");
             return false;
@@ -677,6 +726,14 @@ public sealed class ApiKeyService : IApiKeyService
          if (request.ExpectedEnvironment.HasValue && parsed.Environment != request.ExpectedEnvironment.Value)
          {
             error = TokenError.Create(TokenErrorCode.PrefixMismatch, "API key environment does not match expected environment.");
+            return false;
+         }
+
+         if (!string.IsNullOrWhiteSpace(request.ExpectedCustomEnvironmentLabel)
+            && (parsed.Environment != ApiKeyEnvironment.Custom
+               || !parsed.EnvironmentSegment.Equals(request.ExpectedCustomEnvironmentLabel.AsSpan().Trim(), StringComparison.OrdinalIgnoreCase)))
+         {
+            error = TokenError.Create(TokenErrorCode.PrefixMismatch, "API key custom environment label does not match expected label.");
             return false;
          }
       }
@@ -702,6 +759,11 @@ public sealed class ApiKeyService : IApiKeyService
          if (pepperResult.Failed)
          {
             return pepperResult;
+         }
+
+         if (pepperLen < 32 || pepperLen > MaxPepperKeyBytes)
+         {
+            return new(TokenError.Create(TokenErrorCode.KeyPurposeMismatch, "API key pepper provider returned invalid key material."));
          }
 
          ComputeBoundSecretHash(
@@ -854,7 +916,11 @@ public sealed class ApiKeyService : IApiKeyService
       {
          var activeRes = _pepperKeyProvider.TryExportActiveKey(pepperBuf, out activeKeyId, out var pepperLen);
 
-         if (activeRes.Failed || string.Equals(activeKeyId, record.PepperKeyId, StringComparison.Ordinal))
+         if (activeRes.Failed
+            || pepperLen < 32
+            || pepperLen > MaxPepperKeyBytes
+            || string.IsNullOrWhiteSpace(activeKeyId)
+            || string.Equals(activeKeyId, record.PepperKeyId, StringComparison.Ordinal))
          {
             return false;
          }
