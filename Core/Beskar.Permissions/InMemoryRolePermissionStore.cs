@@ -14,6 +14,8 @@ public sealed class InMemoryRolePermissionStore<TMask> : IRolePermissionStore<TM
    private readonly IPermissionCatalog<TMask> _catalog;
    private readonly ConcurrentDictionary<string, RoleEntry> _globalRoles = new(StringComparer.OrdinalIgnoreCase);
    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, RoleEntry>> _tenantRoles = new(StringComparer.Ordinal);
+   private int _hasGlobalRoles;
+   private int _hasTenantRoles;
    private long _revision;
 
    /// <summary>Initializes a new <see cref="InMemoryRolePermissionStore{TMask}"/> backed by <paramref name="catalog"/>.</summary>
@@ -88,18 +90,29 @@ public sealed class InMemoryRolePermissionStore<TMask> : IRolePermissionStore<TM
    public void SetRole(string roleName, TMask mask, string? tenantId = null, TMask explicitDenyMask = default)
    {
       ArgumentException.ThrowIfNullOrWhiteSpace(roleName);
+
+      var trimmedRole = roleName.Trim();
+      ValidateIdentifier(trimmedRole, nameof(roleName));
+
+      if (!string.IsNullOrEmpty(tenantId))
+      {
+         ValidateIdentifier(tenantId, nameof(tenantId));
+      }
+
       var entry = new RoleEntry(mask.Except(explicitDenyMask), explicitDenyMask);
 
       if (string.IsNullOrEmpty(tenantId))
       {
-         _globalRoles[roleName] = entry;
+         _globalRoles[trimmedRole] = entry;
+         Volatile.Write(ref _hasGlobalRoles, 1);
       }
       else
       {
          var tenantMap = _tenantRoles.GetOrAdd(
             tenantId,
             static _ => new ConcurrentDictionary<string, RoleEntry>(StringComparer.OrdinalIgnoreCase));
-         tenantMap[roleName] = entry;
+         tenantMap[trimmedRole] = entry;
+         Volatile.Write(ref _hasTenantRoles, 1);
       }
 
       Interlocked.Increment(ref _revision);
@@ -113,15 +126,16 @@ public sealed class InMemoryRolePermissionStore<TMask> : IRolePermissionStore<TM
          return false;
       }
 
+      var trimmedRole = roleName.Trim();
       bool removed;
 
       if (string.IsNullOrEmpty(tenantId))
       {
-         removed = _globalRoles.TryRemove(roleName, out _);
+         removed = Volatile.Read(ref _hasGlobalRoles) != 0 && _globalRoles.TryRemove(trimmedRole, out _);
       }
-      else if (_tenantRoles.TryGetValue(tenantId, out var tenantMap))
+      else if (Volatile.Read(ref _hasTenantRoles) != 0 && _tenantRoles.TryGetValue(tenantId, out var tenantMap))
       {
-         removed = tenantMap.TryRemove(roleName, out _);
+         removed = tenantMap.TryRemove(trimmedRole, out _);
       }
       else
       {
@@ -138,44 +152,63 @@ public sealed class InMemoryRolePermissionStore<TMask> : IRolePermissionStore<TM
 
    private bool TryGetRoleEntry(ReadOnlySpan<char> roleName, string? tenantId, out RoleEntry entry)
    {
-      if (roleName.IsEmpty)
+      var trimmedRole = roleName.Trim();
+
+      if (trimmedRole.IsEmpty)
       {
          entry = default;
          return false;
       }
 
       if (!string.IsNullOrEmpty(tenantId)
-         && !_tenantRoles.IsEmpty
-         && _tenantRoles.TryGetValue(tenantId, out var tenantMap)
-         && !tenantMap.IsEmpty)
+         && Volatile.Read(ref _hasTenantRoles) != 0
+         && _tenantRoles.TryGetValue(tenantId, out var tenantMap))
       {
          var tenantLookup = tenantMap.GetAlternateLookup<ReadOnlySpan<char>>();
 
-         if (tenantLookup.TryGetValue(roleName, out entry))
+         if (tenantLookup.TryGetValue(trimmedRole, out entry))
          {
             return true;
          }
       }
 
-      if (!_globalRoles.IsEmpty)
+      if (Volatile.Read(ref _hasGlobalRoles) != 0)
       {
          var globalLookup = _globalRoles.GetAlternateLookup<ReadOnlySpan<char>>();
 
-         if (globalLookup.TryGetValue(roleName, out entry))
+         if (globalLookup.TryGetValue(trimmedRole, out entry))
          {
             return true;
          }
       }
 
-      if (_catalog.TryGetRoleMask(roleName, out var allowMask))
+      if (_catalog.TryGetRoleMask(trimmedRole, out var allowMask))
       {
-         _catalog.TryGetRoleDenyMask(roleName, out var denyMask);
+         _catalog.TryGetRoleDenyMask(trimmedRole, out var denyMask);
          entry = new RoleEntry(allowMask, denyMask);
          return true;
       }
 
       entry = default;
       return false;
+   }
+
+   private static void ValidateIdentifier(string value, string paramName)
+   {
+      ArgumentException.ThrowIfNullOrWhiteSpace(value, paramName);
+
+      if (value.Length > 128)
+      {
+         throw new ArgumentException("Identifier exceeds 128 characters.", paramName);
+      }
+
+      for (var i = 0; i < value.Length; i++)
+      {
+         if (char.IsControl(value[i]))
+         {
+            throw new ArgumentException("Identifier cannot contain control characters.", paramName);
+         }
+      }
    }
 
    private readonly record struct RoleEntry(TMask AllowMask, TMask DenyMask);

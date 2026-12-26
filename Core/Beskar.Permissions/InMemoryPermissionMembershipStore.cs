@@ -12,12 +12,13 @@ namespace Beskar.Permissions;
 public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipStore
 {
    private const int MaxGroupHierarchyDepth = 32;
+   private const int MinPruneThreshold = 64;
 
    private readonly Lock _gate = new();
    private readonly TimeProvider _timeProvider;
-   private readonly Dictionary<GroupKey, GroupEntry> _groups = [];
-   private readonly Dictionary<MemberKey, DateTimeOffset?> _members = [];
-   private readonly Dictionary<RoleAssignmentKey, DateTimeOffset?> _roleAssignments = [];
+   private readonly Dictionary<string, TenantMembershipState> _tenants = new(StringComparer.Ordinal);
+   private int _timedEntryCount;
+   private int _nextPruneThreshold = MinPruneThreshold;
 
    /// <summary>Initializes a new <see cref="InMemoryPermissionMembershipStore"/>.</summary>
    public InMemoryPermissionMembershipStore(TimeProvider? timeProvider = null)
@@ -38,6 +39,13 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
       ValidateIdentifier(groupId, nameof(groupId));
       ArgumentException.ThrowIfNullOrWhiteSpace(displayName);
 
+      var tenantKey = NormalizeTenant(tenantId);
+
+      if (tenantKey.Length > 0)
+      {
+         ValidateIdentifier(tenantKey, nameof(tenantId));
+      }
+
       if (!string.IsNullOrEmpty(parentGroupId))
       {
          ValidateIdentifier(parentGroupId, nameof(parentGroupId));
@@ -48,42 +56,81 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
          }
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
       var normalizedParent = string.IsNullOrEmpty(parentGroupId) ? null : parentGroupId;
       var now = _timeProvider.GetUtcNow();
 
       lock (_gate)
       {
+         _tenants.TryGetValue(tenantKey, out var tenant);
+
+         var upwardEdges = 0;
+
          if (normalizedParent is not null)
          {
+            upwardEdges = 1;
             var cursor = normalizedParent;
-            var depth = 0;
 
-            while (cursor is not null && depth < MaxGroupHierarchyDepth)
+            while (cursor is not null)
             {
                if (string.Equals(cursor, groupId, StringComparison.Ordinal))
                {
                   throw new InvalidOperationException($"Circular group hierarchy detected involving '{groupId}'.");
                }
 
-               if (!_groups.TryGetValue(new GroupKey(tenantKey, cursor), out var parentEntry))
+               if (tenant is null || !tenant.Groups.TryGetValue(cursor, out var parentEntry))
+               {
+                  break;
+               }
+
+               if (string.IsNullOrEmpty(parentEntry.ParentGroupId))
                {
                   break;
                }
 
                cursor = parentEntry.ParentGroupId;
-               depth++;
-            }
+               upwardEdges++;
 
-            if (depth >= MaxGroupHierarchyDepth)
-            {
-               throw new InvalidOperationException($"Group hierarchy depth exceeds maximum of {MaxGroupHierarchyDepth}.");
+               if (upwardEdges >= MaxGroupHierarchyDepth)
+               {
+                  throw new InvalidOperationException($"Group hierarchy depth exceeds maximum of {MaxGroupHierarchyDepth}.");
+               }
             }
          }
 
-         var key = new GroupKey(tenantKey, groupId);
-         var createdAt = _groups.TryGetValue(key, out var existing) ? existing.CreatedAtUtc : now;
-         _groups[key] = new GroupEntry(groupId, displayName.Trim(), tenantId, scope, normalizedParent, createdAt);
+         var maxDescendantDepth = tenant is not null
+            ? ComputeMaxDescendantDepthLocked(tenant, groupId, normalizedParent, upwardEdges)
+            : 0;
+
+         if (upwardEdges + 1 + maxDescendantDepth > MaxGroupHierarchyDepth)
+         {
+            throw new InvalidOperationException($"Group hierarchy depth exceeds maximum of {MaxGroupHierarchyDepth}.");
+         }
+
+         if (tenant is null)
+         {
+            tenant = new TenantMembershipState();
+            _tenants[tenantKey] = tenant;
+         }
+
+         var createdAt = now;
+
+         if (tenant.Groups.TryGetValue(groupId, out var existing))
+         {
+            createdAt = existing.CreatedAtUtc;
+
+            if (existing.ParentGroupId is not null
+               && !string.Equals(existing.ParentGroupId, normalizedParent, StringComparison.Ordinal))
+            {
+               RemoveChildLinkLocked(tenant, existing.ParentGroupId, groupId);
+            }
+         }
+
+         tenant.Groups[groupId] = new GroupEntry(groupId, displayName.Trim(), tenantId, scope, normalizedParent, createdAt);
+
+         if (normalizedParent is not null)
+         {
+            AddChildLinkLocked(tenant, normalizedParent, groupId);
+         }
       }
 
       return ValueTask.CompletedTask;
@@ -103,56 +150,62 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
 
       lock (_gate)
       {
-         var removed = _groups.Remove(new GroupKey(tenantKey, groupId));
-
-         var childKeys = new List<GroupKey>();
-
-         foreach (var pair in _groups)
+         if (!_tenants.TryGetValue(tenantKey, out var tenant))
          {
-            if (string.Equals(pair.Key.TenantKey, tenantKey, StringComparison.Ordinal)
-               && string.Equals(pair.Value.ParentGroupId, groupId, StringComparison.Ordinal))
+            return ValueTask.FromResult(false);
+         }
+
+         var removed = tenant.Groups.Remove(groupId, out var removedGroup);
+
+         if (removed && removedGroup?.ParentGroupId is not null)
+         {
+            RemoveChildLinkLocked(tenant, removedGroup.ParentGroupId, groupId);
+         }
+
+         if (tenant.ChildrenByParent.Remove(groupId, out var children))
+         {
+            foreach (var childId in children)
             {
-               childKeys.Add(pair.Key);
+               if (tenant.Groups.TryGetValue(childId, out var childEntry))
+               {
+                  tenant.Groups[childId] = childEntry with { ParentGroupId = null };
+               }
             }
          }
 
-         for (var i = 0; i < childKeys.Count; i++)
+         if (tenant.GroupMembers.Remove(groupId, out var memberSubjects))
          {
-            var child = _groups[childKeys[i]];
-            _groups[childKeys[i]] = child with { ParentGroupId = null };
-         }
-
-         var memberKeys = new List<MemberKey>();
-
-         foreach (var key in _members.Keys)
-         {
-            if (string.Equals(key.TenantKey, tenantKey, StringComparison.Ordinal)
-               && string.Equals(key.GroupId, groupId, StringComparison.Ordinal))
+            foreach (var subjectId in memberSubjects)
             {
-               memberKeys.Add(key);
+               if (tenant.SubjectGroups.TryGetValue(subjectId, out var subjectGroups))
+               {
+                  if (subjectGroups.Remove(groupId, out var exp) && exp.HasValue)
+                  {
+                     _timedEntryCount--;
+                  }
+
+                  if (subjectGroups.Count == 0)
+                  {
+                     tenant.SubjectGroups.Remove(subjectId);
+                  }
+               }
             }
          }
 
-         for (var i = 0; i < memberKeys.Count; i++)
+         if (tenant.RoleAssignmentsByPrincipal.Remove(new PrincipalKey(PermissionPrincipalKind.Group, groupId), out var groupRoles))
          {
-            _members.Remove(memberKeys[i]);
-         }
-
-         var assignKeys = new List<RoleAssignmentKey>();
-
-         foreach (var key in _roleAssignments.Keys)
-         {
-            if (key.Kind == PermissionPrincipalKind.Group
-               && string.Equals(key.TenantKey, tenantKey, StringComparison.Ordinal)
-               && string.Equals(key.PrincipalId, groupId, StringComparison.Ordinal))
+            foreach (var roleEntry in groupRoles.Values)
             {
-               assignKeys.Add(key);
+               if (roleEntry.ExpiresAtUtc.HasValue)
+               {
+                  _timedEntryCount--;
+               }
             }
          }
 
-         for (var i = 0; i < assignKeys.Count; i++)
+         if (tenant.IsEmpty)
          {
-            _roleAssignments.Remove(assignKeys[i]);
+            _tenants.Remove(tenantKey);
          }
 
          return ValueTask.FromResult(removed);
@@ -173,7 +226,8 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
 
       lock (_gate)
       {
-         if (!_groups.TryGetValue(new GroupKey(tenantKey, groupId), out var entry))
+         if (!_tenants.TryGetValue(tenantKey, out var tenant)
+            || !tenant.Groups.TryGetValue(groupId, out var entry))
          {
             return ValueTask.FromResult<PermissionGroupInfo?>(null);
          }
@@ -193,21 +247,21 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
 
       lock (_gate)
       {
-         var list = new List<PermissionGroupInfo>();
-
-         foreach (var pair in _groups)
+         if (!_tenants.TryGetValue(tenantKey, out var tenant) || tenant.Groups.Count == 0)
          {
-            if (!string.Equals(pair.Key.TenantKey, tenantKey, StringComparison.Ordinal))
+            return ValueTask.FromResult<IReadOnlyList<PermissionGroupInfo>>([]);
+         }
+
+         var list = new List<PermissionGroupInfo>(tenant.Groups.Count);
+
+         foreach (var entry in tenant.Groups.Values)
+         {
+            if (scope.HasValue && !entry.Scope.Equals(scope.Value))
             {
                continue;
             }
 
-            if (scope.HasValue && !pair.Value.Scope.Equals(scope.Value))
-            {
-               continue;
-            }
-
-            list.Add(pair.Value.ToInfo());
+            list.Add(entry.ToInfo());
          }
 
          return ValueTask.FromResult<IReadOnlyList<PermissionGroupInfo>>(list);
@@ -226,6 +280,13 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
       ValidateIdentifier(groupId, nameof(groupId));
       ValidateIdentifier(subjectId, nameof(subjectId));
 
+      var tenantKey = NormalizeTenant(tenantId);
+
+      if (tenantKey.Length > 0)
+      {
+         ValidateIdentifier(tenantKey, nameof(tenantId));
+      }
+
       var now = _timeProvider.GetUtcNow();
 
       if (expiresAtUtc.HasValue && expiresAtUtc.Value <= now)
@@ -233,11 +294,44 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
          throw new ArgumentOutOfRangeException(nameof(expiresAtUtc), "Membership expiry must be in the future.");
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
-
       lock (_gate)
       {
-         _members[new MemberKey(tenantKey, groupId, subjectId)] = expiresAtUtc;
+         if (!_tenants.TryGetValue(tenantKey, out var tenant))
+         {
+            tenant = new TenantMembershipState();
+            _tenants[tenantKey] = tenant;
+         }
+
+         if (!tenant.SubjectGroups.TryGetValue(subjectId, out var subjectGroups))
+         {
+            subjectGroups = new Dictionary<string, DateTimeOffset?>(StringComparer.Ordinal);
+            tenant.SubjectGroups[subjectId] = subjectGroups;
+         }
+
+         var hadTimed = subjectGroups.TryGetValue(groupId, out var existingExpiry) && existingExpiry.HasValue;
+         subjectGroups[groupId] = expiresAtUtc;
+
+         if (!tenant.GroupMembers.TryGetValue(groupId, out var members))
+         {
+            members = new HashSet<string>(StringComparer.Ordinal);
+            tenant.GroupMembers[groupId] = members;
+         }
+
+         members.Add(subjectId);
+
+         if (!hadTimed && expiresAtUtc.HasValue)
+         {
+            _timedEntryCount++;
+         }
+         else if (hadTimed && !expiresAtUtc.HasValue)
+         {
+            _timedEntryCount--;
+         }
+
+         if (_timedEntryCount >= _nextPruneThreshold)
+         {
+            PruneExpiredLocked(now);
+         }
       }
 
       return ValueTask.CompletedTask;
@@ -261,7 +355,43 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
 
       lock (_gate)
       {
-         return ValueTask.FromResult(_members.Remove(new MemberKey(tenantKey, groupId, subjectId)));
+         if (!_tenants.TryGetValue(tenantKey, out var tenant)
+            || !tenant.SubjectGroups.TryGetValue(subjectId, out var subjectGroups))
+         {
+            return ValueTask.FromResult(false);
+         }
+
+         var removed = subjectGroups.Remove(groupId, out var exp);
+
+         if (removed)
+         {
+            if (exp.HasValue)
+            {
+               _timedEntryCount--;
+            }
+
+            if (subjectGroups.Count == 0)
+            {
+               tenant.SubjectGroups.Remove(subjectId);
+            }
+
+            if (tenant.GroupMembers.TryGetValue(groupId, out var members))
+            {
+               members.Remove(subjectId);
+
+               if (members.Count == 0)
+               {
+                  tenant.GroupMembers.Remove(groupId);
+               }
+            }
+
+            if (tenant.IsEmpty)
+            {
+               _tenants.Remove(tenantKey);
+            }
+         }
+
+         return ValueTask.FromResult(removed);
       }
    }
 
@@ -283,15 +413,66 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
 
       lock (_gate)
       {
-         var list = new List<string>();
-
-         foreach (var pair in _members)
+         if (!_tenants.TryGetValue(tenantKey, out var tenant)
+            || !tenant.GroupMembers.TryGetValue(groupId, out var members)
+            || members.Count == 0)
          {
-            if (string.Equals(pair.Key.TenantKey, tenantKey, StringComparison.Ordinal)
-               && string.Equals(pair.Key.GroupId, groupId, StringComparison.Ordinal)
-               && (!pair.Value.HasValue || pair.Value.Value > now))
+            return ValueTask.FromResult<IReadOnlyList<string>>([]);
+         }
+
+         var list = new List<string>(members.Count);
+         List<string>? expiredSubjects = null;
+
+         foreach (var subjectId in members)
+         {
+            if (!tenant.SubjectGroups.TryGetValue(subjectId, out var subjectGroups)
+               || !subjectGroups.TryGetValue(groupId, out var exp))
             {
-               list.Add(pair.Key.SubjectId);
+               expiredSubjects ??= [];
+               expiredSubjects.Add(subjectId);
+               continue;
+            }
+
+            if (exp.HasValue && exp.Value <= now)
+            {
+               expiredSubjects ??= [];
+               expiredSubjects.Add(subjectId);
+               continue;
+            }
+
+            list.Add(subjectId);
+         }
+
+         if (expiredSubjects is not null)
+         {
+            for (var i = 0; i < expiredSubjects.Count; i++)
+            {
+               var subjectId = expiredSubjects[i];
+               members.Remove(subjectId);
+
+               if (tenant.SubjectGroups.TryGetValue(subjectId, out var subjectGroups)
+                  && subjectGroups.Remove(groupId, out var exp))
+               {
+                  if (exp.HasValue)
+                  {
+                     _timedEntryCount--;
+                  }
+
+                  if (subjectGroups.Count == 0)
+                  {
+                     tenant.SubjectGroups.Remove(subjectId);
+                  }
+               }
+            }
+
+            if (members.Count == 0)
+            {
+               tenant.GroupMembers.Remove(groupId);
+            }
+
+            if (tenant.IsEmpty)
+            {
+               _tenants.Remove(tenantKey);
             }
          }
 
@@ -357,32 +538,66 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
 
       lock (_gate)
       {
+         if (!_tenants.TryGetValue(tenantKey, out var tenant))
+         {
+            return ValueTask.FromResult(ResolvedSubjectMemberships.Empty);
+         }
+
          var effectiveGroups = new HashSet<string>(StringComparer.Ordinal);
          var expansionQueue = new Queue<(string GroupId, int Depth)>();
 
-         foreach (var pair in _members)
+         if (tenant.SubjectGroups.TryGetValue(subjectId, out var directGroups))
          {
-            if (!string.Equals(pair.Key.TenantKey, tenantKey, StringComparison.Ordinal)
-               || !string.Equals(pair.Key.SubjectId, subjectId, StringComparison.Ordinal))
+            List<string>? expiredGroups = null;
+
+            foreach (var pair in directGroups)
             {
-               continue;
+               if (pair.Value.HasValue && pair.Value.Value <= now)
+               {
+                  expiredGroups ??= [];
+                  expiredGroups.Add(pair.Key);
+                  continue;
+               }
+
+               if (tenant.Groups.TryGetValue(pair.Key, out var groupEntry)
+                  && !groupEntry.Scope.IsGlobal
+                  && !scopes.Contains(groupEntry.Scope.Value))
+               {
+                  continue;
+               }
+
+               if (effectiveGroups.Add(pair.Key))
+               {
+                  expansionQueue.Enqueue((pair.Key, 0));
+               }
             }
 
-            if (pair.Value.HasValue && pair.Value.Value <= now)
+            if (expiredGroups is not null)
             {
-               continue;
-            }
+               for (var i = 0; i < expiredGroups.Count; i++)
+               {
+                  var expiredGroupId = expiredGroups[i];
 
-            if (_groups.TryGetValue(new GroupKey(tenantKey, pair.Key.GroupId), out var groupEntry)
-               && !groupEntry.Scope.IsGlobal
-               && !scopes.Contains(groupEntry.Scope.Value))
-            {
-               continue;
-            }
+                  if (directGroups.Remove(expiredGroupId, out var exp) && exp.HasValue)
+                  {
+                     _timedEntryCount--;
+                  }
 
-            if (effectiveGroups.Add(pair.Key.GroupId))
-            {
-               expansionQueue.Enqueue((pair.Key.GroupId, 0));
+                  if (tenant.GroupMembers.TryGetValue(expiredGroupId, out var members))
+                  {
+                     members.Remove(subjectId);
+
+                     if (members.Count == 0)
+                     {
+                        tenant.GroupMembers.Remove(expiredGroupId);
+                     }
+                  }
+               }
+
+               if (directGroups.Count == 0)
+               {
+                  tenant.SubjectGroups.Remove(subjectId);
+               }
             }
          }
 
@@ -395,7 +610,7 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
                continue;
             }
 
-            if (!_groups.TryGetValue(new GroupKey(tenantKey, currentGroupId), out var currentEntry)
+            if (!tenant.Groups.TryGetValue(currentGroupId, out var currentEntry)
                || string.IsNullOrEmpty(currentEntry.ParentGroupId))
             {
                continue;
@@ -403,7 +618,7 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
 
             var parentId = currentEntry.ParentGroupId;
 
-            if (_groups.TryGetValue(new GroupKey(tenantKey, parentId), out var parentEntry)
+            if (tenant.Groups.TryGetValue(parentId, out var parentEntry)
                && !parentEntry.Scope.IsGlobal
                && !scopes.Contains(parentEntry.Scope.Value))
             {
@@ -418,36 +633,77 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
 
          var roles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-         foreach (var pair in _roleAssignments)
+         CollectPrincipalRolesLocked(
+            tenant,
+            new PrincipalKey(PermissionPrincipalKind.Subject, subjectId),
+            scopes,
+            now,
+            roles);
+
+         foreach (var groupId in effectiveGroups)
          {
-            if (!string.Equals(pair.Key.TenantKey, tenantKey, StringComparison.Ordinal))
-            {
-               continue;
-            }
+            CollectPrincipalRolesLocked(
+               tenant,
+               new PrincipalKey(PermissionPrincipalKind.Group, groupId),
+               scopes,
+               now,
+               roles);
+         }
 
-            if (pair.Value.HasValue && pair.Value.Value <= now)
-            {
-               continue;
-            }
-
-            if (!scopes.Contains(pair.Key.ScopeKey))
-            {
-               continue;
-            }
-
-            var matches = pair.Key.Kind == PermissionPrincipalKind.Subject
-               ? string.Equals(pair.Key.PrincipalId, subjectId, StringComparison.Ordinal)
-               : effectiveGroups.Contains(pair.Key.PrincipalId);
-
-            if (matches)
-            {
-               roles.Add(pair.Key.RoleName);
-            }
+         if (tenant.IsEmpty)
+         {
+            _tenants.Remove(tenantKey);
          }
 
          return ValueTask.FromResult(new ResolvedSubjectMemberships(
             effectiveGroups.Count == 0 ? [] : [.. effectiveGroups],
             roles.Count == 0 ? [] : [.. roles]));
+      }
+   }
+
+   private void CollectPrincipalRolesLocked(
+      TenantMembershipState tenant,
+      PrincipalKey principalKey,
+      HashSet<string> scopes,
+      DateTimeOffset now,
+      HashSet<string> roles)
+   {
+      if (!tenant.RoleAssignmentsByPrincipal.TryGetValue(principalKey, out var assignments))
+      {
+         return;
+      }
+
+      List<PrincipalRoleKey>? expiredKeys = null;
+
+      foreach (var pair in assignments)
+      {
+         if (pair.Value.ExpiresAtUtc.HasValue && pair.Value.ExpiresAtUtc.Value <= now)
+         {
+            expiredKeys ??= [];
+            expiredKeys.Add(pair.Key);
+            continue;
+         }
+
+         if (scopes.Contains(pair.Key.ScopeKey))
+         {
+            roles.Add(pair.Value.RoleName);
+         }
+      }
+
+      if (expiredKeys is not null)
+      {
+         for (var i = 0; i < expiredKeys.Count; i++)
+         {
+            if (assignments.Remove(expiredKeys[i], out var removed) && removed.ExpiresAtUtc.HasValue)
+            {
+               _timedEntryCount--;
+            }
+         }
+
+         if (assignments.Count == 0)
+         {
+            tenant.RoleAssignmentsByPrincipal.Remove(principalKey);
+         }
       }
    }
 
@@ -462,7 +718,17 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
    {
       ct.ThrowIfCancellationRequested();
       ValidateIdentifier(principalId, nameof(principalId));
-      ValidateIdentifier(roleName, nameof(roleName));
+      ArgumentException.ThrowIfNullOrWhiteSpace(roleName);
+
+      var trimmedRole = roleName.Trim();
+      ValidateIdentifier(trimmedRole, nameof(roleName));
+
+      var tenantKey = NormalizeTenant(tenantId);
+
+      if (tenantKey.Length > 0)
+      {
+         ValidateIdentifier(tenantKey, nameof(tenantId));
+      }
 
       var now = _timeProvider.GetUtcNow();
 
@@ -471,11 +737,39 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
          throw new ArgumentOutOfRangeException(nameof(expiresAtUtc), "Role assignment expiry must be in the future.");
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
+      var principalKey = new PrincipalKey(kind, principalId);
+      var roleKey = new PrincipalRoleKey(scope.Value, trimmedRole);
 
       lock (_gate)
       {
-         _roleAssignments[new RoleAssignmentKey(tenantKey, kind, principalId, scope.Value, roleName)] = expiresAtUtc;
+         if (!_tenants.TryGetValue(tenantKey, out var tenant))
+         {
+            tenant = new TenantMembershipState();
+            _tenants[tenantKey] = tenant;
+         }
+
+         if (!tenant.RoleAssignmentsByPrincipal.TryGetValue(principalKey, out var assignments))
+         {
+            assignments = [];
+            tenant.RoleAssignmentsByPrincipal[principalKey] = assignments;
+         }
+
+         var hadTimed = assignments.TryGetValue(roleKey, out var existingEntry) && existingEntry.ExpiresAtUtc.HasValue;
+         assignments[roleKey] = new RoleAssignmentEntry(trimmedRole, expiresAtUtc);
+
+         if (!hadTimed && expiresAtUtc.HasValue)
+         {
+            _timedEntryCount++;
+         }
+         else if (hadTimed && !expiresAtUtc.HasValue)
+         {
+            _timedEntryCount--;
+         }
+
+         if (_timedEntryCount >= _nextPruneThreshold)
+         {
+            PruneExpiredLocked(now);
+         }
       }
 
       return ValueTask.CompletedTask;
@@ -496,11 +790,256 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
          return ValueTask.FromResult(false);
       }
 
+      var trimmedRole = roleName.Trim();
       var tenantKey = NormalizeTenant(tenantId);
+      var principalKey = new PrincipalKey(kind, principalId);
+      var roleKey = new PrincipalRoleKey(scope.Value, trimmedRole);
 
       lock (_gate)
       {
-         return ValueTask.FromResult(_roleAssignments.Remove(new RoleAssignmentKey(tenantKey, kind, principalId, scope.Value, roleName)));
+         if (!_tenants.TryGetValue(tenantKey, out var tenant)
+            || !tenant.RoleAssignmentsByPrincipal.TryGetValue(principalKey, out var assignments))
+         {
+            return ValueTask.FromResult(false);
+         }
+
+         var removed = assignments.Remove(roleKey, out var removedEntry);
+
+         if (removed)
+         {
+            if (removedEntry.ExpiresAtUtc.HasValue)
+            {
+               _timedEntryCount--;
+            }
+
+            if (assignments.Count == 0)
+            {
+               tenant.RoleAssignmentsByPrincipal.Remove(principalKey);
+            }
+
+            if (tenant.IsEmpty)
+            {
+               _tenants.Remove(tenantKey);
+            }
+         }
+
+         return ValueTask.FromResult(removed);
+      }
+   }
+
+   private void PruneExpiredLocked(DateTimeOffset now)
+   {
+      var activeTimed = 0;
+      List<string>? emptyTenants = null;
+
+      foreach (var tenantPair in _tenants)
+      {
+         var tenant = tenantPair.Value;
+         List<string>? emptySubjects = null;
+
+         foreach (var subjectPair in tenant.SubjectGroups)
+         {
+            var subjectId = subjectPair.Key;
+            var groups = subjectPair.Value;
+            List<string>? expiredGroups = null;
+
+            foreach (var groupPair in groups)
+            {
+               if (!groupPair.Value.HasValue)
+               {
+                  continue;
+               }
+
+               if (groupPair.Value.Value <= now)
+               {
+                  expiredGroups ??= [];
+                  expiredGroups.Add(groupPair.Key);
+               }
+               else
+               {
+                  activeTimed++;
+               }
+            }
+
+            if (expiredGroups is not null)
+            {
+               for (var i = 0; i < expiredGroups.Count; i++)
+               {
+                  var expiredGroupId = expiredGroups[i];
+                  groups.Remove(expiredGroupId);
+
+                  if (tenant.GroupMembers.TryGetValue(expiredGroupId, out var members))
+                  {
+                     members.Remove(subjectId);
+
+                     if (members.Count == 0)
+                     {
+                        tenant.GroupMembers.Remove(expiredGroupId);
+                     }
+                  }
+               }
+
+               if (groups.Count == 0)
+               {
+                  emptySubjects ??= [];
+                  emptySubjects.Add(subjectId);
+               }
+            }
+         }
+
+         if (emptySubjects is not null)
+         {
+            for (var i = 0; i < emptySubjects.Count; i++)
+            {
+               tenant.SubjectGroups.Remove(emptySubjects[i]);
+            }
+         }
+
+         List<PrincipalKey>? emptyPrincipals = null;
+
+         foreach (var principalPair in tenant.RoleAssignmentsByPrincipal)
+         {
+            var assignments = principalPair.Value;
+            List<PrincipalRoleKey>? expiredRoles = null;
+
+            foreach (var rolePair in assignments)
+            {
+               if (!rolePair.Value.ExpiresAtUtc.HasValue)
+               {
+                  continue;
+               }
+
+               if (rolePair.Value.ExpiresAtUtc.Value <= now)
+               {
+                  expiredRoles ??= [];
+                  expiredRoles.Add(rolePair.Key);
+               }
+               else
+               {
+                  activeTimed++;
+               }
+            }
+
+            if (expiredRoles is not null)
+            {
+               for (var i = 0; i < expiredRoles.Count; i++)
+               {
+                  assignments.Remove(expiredRoles[i]);
+               }
+
+               if (assignments.Count == 0)
+               {
+                  emptyPrincipals ??= [];
+                  emptyPrincipals.Add(principalPair.Key);
+               }
+            }
+         }
+
+         if (emptyPrincipals is not null)
+         {
+            for (var i = 0; i < emptyPrincipals.Count; i++)
+            {
+               tenant.RoleAssignmentsByPrincipal.Remove(emptyPrincipals[i]);
+            }
+         }
+
+         if (tenant.IsEmpty)
+         {
+            emptyTenants ??= [];
+            emptyTenants.Add(tenantPair.Key);
+         }
+      }
+
+      if (emptyTenants is not null)
+      {
+         for (var i = 0; i < emptyTenants.Count; i++)
+         {
+            _tenants.Remove(emptyTenants[i]);
+         }
+      }
+
+      _timedEntryCount = activeTimed;
+      _nextPruneThreshold = Math.Max(MinPruneThreshold, activeTimed * 2);
+   }
+
+   private static int ComputeMaxDescendantDepthLocked(
+      TenantMembershipState tenant,
+      string rootGroupId,
+      string? candidateParentId,
+      int upwardEdges)
+   {
+      if (!tenant.ChildrenByParent.TryGetValue(rootGroupId, out var rootChildren) || rootChildren.Count == 0)
+      {
+         return 0;
+      }
+
+      var visited = new HashSet<string>(StringComparer.Ordinal) { rootGroupId };
+      var queue = new Queue<(string GroupId, int Depth)>();
+      var maxDepth = 0;
+
+      queue.Enqueue((rootGroupId, 0));
+
+      while (queue.Count > 0)
+      {
+         var (currentId, depth) = queue.Dequeue();
+
+         if (!tenant.ChildrenByParent.TryGetValue(currentId, out var children))
+         {
+            continue;
+         }
+
+         foreach (var childId in children)
+         {
+            if (candidateParentId is not null && string.Equals(childId, candidateParentId, StringComparison.Ordinal))
+            {
+               throw new InvalidOperationException($"Circular group hierarchy detected involving '{rootGroupId}'.");
+            }
+
+            if (!visited.Add(childId))
+            {
+               continue;
+            }
+
+            var nextDepth = depth + 1;
+
+            if (nextDepth > maxDepth)
+            {
+               maxDepth = nextDepth;
+            }
+
+            if (upwardEdges + 1 + maxDepth > MaxGroupHierarchyDepth)
+            {
+               throw new InvalidOperationException($"Group hierarchy depth exceeds maximum of {MaxGroupHierarchyDepth}.");
+            }
+
+            queue.Enqueue((childId, nextDepth));
+         }
+      }
+
+      return maxDepth;
+   }
+
+   private static void AddChildLinkLocked(TenantMembershipState tenant, string parentId, string childId)
+   {
+      if (!tenant.ChildrenByParent.TryGetValue(parentId, out var children))
+      {
+         children = new HashSet<string>(StringComparer.Ordinal);
+         tenant.ChildrenByParent[parentId] = children;
+      }
+
+      children.Add(childId);
+   }
+
+   private static void RemoveChildLinkLocked(TenantMembershipState tenant, string parentId, string childId)
+   {
+      if (tenant.ChildrenByParent.TryGetValue(parentId, out var children))
+      {
+         children.Remove(childId);
+
+         if (children.Count == 0)
+         {
+            tenant.ChildrenByParent.Remove(parentId);
+         }
       }
    }
 
@@ -540,16 +1079,49 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
       }
    }
 
-   private readonly record struct GroupKey(string TenantKey, string GroupId);
+   private sealed class TenantMembershipState
+   {
+      public Dictionary<string, GroupEntry> Groups { get; } = new(StringComparer.Ordinal);
 
-   private readonly record struct MemberKey(string TenantKey, string GroupId, string SubjectId);
+      public Dictionary<string, HashSet<string>> ChildrenByParent { get; } = new(StringComparer.Ordinal);
 
-   private readonly record struct RoleAssignmentKey(
-      string TenantKey,
-      PermissionPrincipalKind Kind,
-      string PrincipalId,
-      string ScopeKey,
-      string RoleName);
+      public Dictionary<string, Dictionary<string, DateTimeOffset?>> SubjectGroups { get; } = new(StringComparer.Ordinal);
+
+      public Dictionary<string, HashSet<string>> GroupMembers { get; } = new(StringComparer.Ordinal);
+
+      public Dictionary<PrincipalKey, Dictionary<PrincipalRoleKey, RoleAssignmentEntry>> RoleAssignmentsByPrincipal { get; } = [];
+
+      public bool IsEmpty
+         => Groups.Count == 0
+            && ChildrenByParent.Count == 0
+            && SubjectGroups.Count == 0
+            && GroupMembers.Count == 0
+            && RoleAssignmentsByPrincipal.Count == 0;
+   }
+
+   private readonly record struct PrincipalKey(PermissionPrincipalKind Kind, string PrincipalId) : IEquatable<PrincipalKey>
+   {
+      public bool Equals(PrincipalKey other)
+         => Kind == other.Kind
+            && string.Equals(PrincipalId, other.PrincipalId, StringComparison.Ordinal);
+
+      public override int GetHashCode()
+         => HashCode.Combine(Kind, StringComparer.Ordinal.GetHashCode(PrincipalId));
+   }
+
+   private readonly record struct PrincipalRoleKey(string ScopeKey, string RoleName) : IEquatable<PrincipalRoleKey>
+   {
+      public bool Equals(PrincipalRoleKey other)
+         => string.Equals(ScopeKey, other.ScopeKey, StringComparison.Ordinal)
+            && string.Equals(RoleName, other.RoleName, StringComparison.OrdinalIgnoreCase);
+
+      public override int GetHashCode()
+         => HashCode.Combine(
+            StringComparer.Ordinal.GetHashCode(ScopeKey),
+            StringComparer.OrdinalIgnoreCase.GetHashCode(RoleName));
+   }
+
+   private readonly record struct RoleAssignmentEntry(string RoleName, DateTimeOffset? ExpiresAtUtc);
 
    private sealed record GroupEntry(
       string GroupId,

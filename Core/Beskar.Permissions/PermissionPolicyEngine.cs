@@ -49,11 +49,12 @@ public sealed class PermissionPolicyEngine<TMask>
       TMask scopeAttenuationMask = default,
       bool expandImplications = true)
    {
-      var granted = expandImplications
-         ? _catalog.ExpandImplications(grantedMask)
-         : grantedMask;
+      var unDeniedDirect = grantedMask.Except(explicitDenyMask);
+      var expanded = expandImplications
+         ? _catalog.ExpandImplications(unDeniedDirect)
+         : unDeniedDirect;
 
-      var afterDeny = granted.Except(explicitDenyMask);
+      var afterDeny = expanded.Except(explicitDenyMask);
 
       if (!hasScopeAttenuation)
       {
@@ -136,11 +137,12 @@ public sealed class PermissionPolicyEngine<TMask>
             EvaluatedAtUtc: now);
       }
 
-      var granted = request.ExpandImplications
-         ? _catalog.ExpandImplications(request.GrantedMask)
-         : request.GrantedMask;
+      var unDeniedDirect = request.GrantedMask.Except(request.ExplicitDenyMask);
+      var expandedUnDenied = request.ExpandImplications
+         ? _catalog.ExpandImplications(unDeniedDirect)
+         : unDeniedDirect;
 
-      var afterDeny = granted.Except(request.ExplicitDenyMask);
+      var afterDeny = expandedUnDenied.Except(request.ExplicitDenyMask);
 
       var effectiveScopeCeiling = request.HasScopeAttenuation
          ? (request.ExpandImplications
@@ -195,6 +197,18 @@ public sealed class PermissionPolicyEngine<TMask>
       {
          case PermissionCheckMode.All:
          {
+            if (request.RequiredMask.IsEmpty)
+            {
+               return new(
+                  IsAllowed: false,
+                  DenyReason: PermissionDenyReason.MissingPermissions,
+                  EffectiveMask: effective,
+                  MissingMask: TMask.Empty,
+                  DeniedByExplicitDenyMask: TMask.Empty,
+                  AttenuatedByScopeMask: TMask.Empty,
+                  EvaluatedAtUtc: now);
+            }
+
             var missing = request.RequiredMask.Except(effective);
 
             if (missing.IsEmpty)
@@ -209,7 +223,16 @@ public sealed class PermissionPolicyEngine<TMask>
                   EvaluatedAtUtc: now);
             }
 
-            var blockedByDeny = granted.Intersect(request.ExplicitDenyMask).Intersect(missing);
+            var blockedByDeny = TMask.Empty;
+
+            if (!request.ExplicitDenyMask.IsEmpty)
+            {
+               var rawExpanded = request.ExpandImplications
+                  ? _catalog.ExpandImplications(request.GrantedMask)
+                  : request.GrantedMask;
+               blockedByDeny = rawExpanded.Except(afterDeny).Intersect(missing);
+            }
+
             var blockedByScope = request.HasScopeAttenuation
                ? afterDeny.Except(effectiveScopeCeiling).Intersect(missing)
                : TMask.Empty;
@@ -232,6 +255,18 @@ public sealed class PermissionPolicyEngine<TMask>
 
          case PermissionCheckMode.Any:
          {
+            if (request.RequiredMask.IsEmpty)
+            {
+               return new(
+                  IsAllowed: false,
+                  DenyReason: PermissionDenyReason.MissingPermissions,
+                  EffectiveMask: effective,
+                  MissingMask: TMask.Empty,
+                  DeniedByExplicitDenyMask: TMask.Empty,
+                  AttenuatedByScopeMask: TMask.Empty,
+                  EvaluatedAtUtc: now);
+            }
+
             if (effective.HasAny(request.RequiredMask))
             {
                return new(
@@ -244,7 +279,16 @@ public sealed class PermissionPolicyEngine<TMask>
                   EvaluatedAtUtc: now);
             }
 
-            var blockedByDeny = granted.Intersect(request.ExplicitDenyMask).Intersect(request.RequiredMask);
+            var blockedByDeny = TMask.Empty;
+
+            if (!request.ExplicitDenyMask.IsEmpty)
+            {
+               var rawExpanded = request.ExpandImplications
+                  ? _catalog.ExpandImplications(request.GrantedMask)
+                  : request.GrantedMask;
+               blockedByDeny = rawExpanded.Except(afterDeny).Intersect(request.RequiredMask);
+            }
+
             var blockedByScope = request.HasScopeAttenuation
                ? afterDeny.Except(effectiveScopeCeiling).Intersect(request.RequiredMask)
                : TMask.Empty;

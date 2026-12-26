@@ -31,9 +31,11 @@ public sealed class SharedRoleCatalog
          return false;
       }
 
+      var trimmedRole = roleName.Trim();
+
       lock (_gate)
       {
-         return _roleNames.Contains(roleName);
+         return _roleNames.Contains(trimmedRole);
       }
    }
 
@@ -50,6 +52,13 @@ public sealed class SharedRoleCatalog
       ArgumentNullException.ThrowIfNull(configure);
 
       var trimmedRole = roleName.Trim();
+      ValidateIdentifier(trimmedRole, nameof(roleName));
+
+      if (!string.IsNullOrEmpty(tenantId))
+      {
+         ValidateIdentifier(tenantId, nameof(tenantId));
+      }
+
       var builder = new SharedRoleBuilder(trimmedRole, tenantId);
       configure(builder);
 
@@ -76,6 +85,13 @@ public sealed class SharedRoleCatalog
       ArgumentException.ThrowIfNullOrWhiteSpace(roleName);
 
       var trimmedRole = roleName.Trim();
+      ValidateIdentifier(trimmedRole, nameof(roleName));
+
+      if (!string.IsNullOrEmpty(tenantId))
+      {
+         ValidateIdentifier(tenantId, nameof(tenantId));
+      }
+
       store.SetRole(trimmedRole, allowMask, tenantId, explicitDenyMask);
 
       lock (_gate)
@@ -84,5 +100,23 @@ public sealed class SharedRoleCatalog
       }
 
       return this;
+   }
+
+   private static void ValidateIdentifier(string value, string paramName)
+   {
+      ArgumentException.ThrowIfNullOrWhiteSpace(value, paramName);
+
+      if (value.Length > 128)
+      {
+         throw new ArgumentException("Identifier exceeds 128 characters.", paramName);
+      }
+
+      for (var i = 0; i < value.Length; i++)
+      {
+         if (char.IsControl(value[i]))
+         {
+            throw new ArgumentException("Identifier cannot contain control characters.", paramName);
+         }
+      }
    }
 }

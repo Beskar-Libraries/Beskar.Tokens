@@ -6,20 +6,32 @@ namespace Beskar.Permissions;
 
 /// <summary>
 /// Thread-safe, deterministic in-memory <see cref="IMfaElevationStore"/> with tick-exact expiry,
-/// case-sensitive tenant/subject/session isolation, and scoped elevation resolution.
+/// case-sensitive tenant/subject/session isolation, per-tenant eviction fairness, and scoped elevation resolution.
 /// </summary>
 public sealed class InMemoryMfaElevationStore : IMfaElevationStore
 {
+   private const int MinPruneThreshold = 64;
+
    private readonly Lock _gate = new();
-   private readonly Dictionary<ElevationKey, MfaElevationGrant> _grants = new();
+   private readonly Dictionary<string, TenantElevationBucket> _tenants = new(StringComparer.Ordinal);
    private readonly TimeProvider _timeProvider;
    private readonly int _maxEntries;
+   private readonly int _maxEntriesPerTenant;
+   private int _totalCount;
+   private int _writesSincePrune;
 
    /// <summary>Initializes a new <see cref="InMemoryMfaElevationStore"/>.</summary>
    public InMemoryMfaElevationStore(TimeProvider? timeProvider = null, int maxEntries = 100_000)
+      : this(timeProvider, maxEntries, maxEntries)
+   {
+   }
+
+   /// <summary>Initializes a new <see cref="InMemoryMfaElevationStore"/> with explicit global and per-tenant entry bounds.</summary>
+   public InMemoryMfaElevationStore(TimeProvider? timeProvider, int maxEntries, int maxEntriesPerTenant)
    {
       _timeProvider = timeProvider ?? TimeProvider.System;
       _maxEntries = Math.Max(64, maxEntries);
+      _maxEntriesPerTenant = Math.Clamp(maxEntriesPerTenant, 1, _maxEntries);
    }
 
    /// <inheritdoc />
@@ -32,6 +44,7 @@ public sealed class InMemoryMfaElevationStore : IMfaElevationStore
       string? method = null,
       CancellationToken ct = default)
    {
+      ct.ThrowIfCancellationRequested();
       ValidateIdentifier(subjectId, nameof(subjectId));
 
       if (duration <= TimeSpan.Zero)
@@ -39,11 +52,12 @@ public sealed class InMemoryMfaElevationStore : IMfaElevationStore
          throw new ArgumentOutOfRangeException(nameof(duration), "Elevation duration must be positive.");
       }
 
-      var normalizedSession = string.IsNullOrWhiteSpace(sessionId) ? string.Empty : sessionId;
+      var normalizedSession = string.Empty;
 
-      if (normalizedSession.Length > 0)
+      if (!string.IsNullOrEmpty(sessionId))
       {
-         ValidateIdentifier(normalizedSession, nameof(sessionId));
+         ValidateIdentifier(sessionId, nameof(sessionId));
+         normalizedSession = sessionId;
       }
 
       var tenantKey = NormalizeTenant(tenantId);
@@ -58,7 +72,7 @@ public sealed class InMemoryMfaElevationStore : IMfaElevationStore
 
       var now = _timeProvider.GetUtcNow();
       var expiresAt = duration > DateTimeOffset.MaxValue - now ? DateTimeOffset.MaxValue : now.Add(duration);
-      var key = new ElevationKey(tenantKey, subjectId, normalizedSession, scope.Value);
+      var key = new SubjectElevationKey(normalizedSession, scope.Value);
       var grant = new MfaElevationGrant(
          subjectId,
          string.IsNullOrEmpty(tenantKey) ? null : tenantKey,
@@ -70,14 +84,55 @@ public sealed class InMemoryMfaElevationStore : IMfaElevationStore
 
       lock (_gate)
       {
-         PruneExpiredLocked(now, force: _grants.Count >= _maxEntries);
+         var isUpdate = _tenants.TryGetValue(tenantKey, out var existingBucket)
+            && existingBucket.BySubject.TryGetValue(subjectId, out var existingSubjectGrants)
+            && existingSubjectGrants.ContainsKey(key);
 
-         if (_grants.Count >= _maxEntries && !_grants.ContainsKey(key))
+         if (!isUpdate)
          {
-            EvictSoonestExpiringLocked();
+            _writesSincePrune++;
+            var atGlobalCap = _totalCount >= _maxEntries;
+            var atTenantCap = existingBucket is not null && existingBucket.Count >= _maxEntriesPerTenant;
+
+            if (atGlobalCap || atTenantCap || _writesSincePrune >= Math.Max(MinPruneThreshold, _totalCount))
+            {
+               PruneExpiredLocked(now);
+               _writesSincePrune = 0;
+               _tenants.TryGetValue(tenantKey, out existingBucket);
+            }
+
+            if (existingBucket is not null && existingBucket.Count >= _maxEntriesPerTenant)
+            {
+               EvictSoonestExpiringInTenantLocked(tenantKey, existingBucket);
+               _tenants.TryGetValue(tenantKey, out existingBucket);
+            }
+            else if (_totalCount >= _maxEntries)
+            {
+               EvictSoonestExpiringFairLocked(tenantKey);
+               _tenants.TryGetValue(tenantKey, out existingBucket);
+            }
          }
 
-         _grants[key] = grant;
+         if (existingBucket is null)
+         {
+            existingBucket = new TenantElevationBucket();
+            _tenants[tenantKey] = existingBucket;
+         }
+
+         if (!existingBucket.BySubject.TryGetValue(subjectId, out var subjectGrants))
+         {
+            subjectGrants = [];
+            existingBucket.BySubject[subjectId] = subjectGrants;
+         }
+
+         var existed = subjectGrants.ContainsKey(key);
+         subjectGrants[key] = grant;
+
+         if (!existed)
+         {
+            existingBucket.Count++;
+            _totalCount++;
+         }
       }
 
       return ValueTask.FromResult(grant);
@@ -91,13 +146,20 @@ public sealed class InMemoryMfaElevationStore : IMfaElevationStore
       ReadOnlyMemory<PermissionScope> scopeHierarchy = default,
       CancellationToken ct = default)
    {
+      ct.ThrowIfCancellationRequested();
+
+      if (!string.IsNullOrEmpty(sessionId) && string.IsNullOrWhiteSpace(sessionId))
+      {
+         throw new ArgumentException("Session identifier cannot be whitespace.", nameof(sessionId));
+      }
+
       if (string.IsNullOrWhiteSpace(subjectId))
       {
          return ValueTask.FromResult<MfaElevationGrant?>(null);
       }
 
       var tenantKey = NormalizeTenant(tenantId);
-      var normalizedSession = string.IsNullOrWhiteSpace(sessionId) ? string.Empty : sessionId;
+      var normalizedSession = string.IsNullOrEmpty(sessionId) ? string.Empty : sessionId;
       var scopeSet = BuildEffectiveScopeSet(scopeHierarchy.Span);
       var now = _timeProvider.GetUtcNow();
 
@@ -105,16 +167,20 @@ public sealed class InMemoryMfaElevationStore : IMfaElevationStore
 
       lock (_gate)
       {
-         foreach (var (key, grant) in _grants)
+         if (!_tenants.TryGetValue(tenantKey, out var bucket)
+            || !bucket.BySubject.TryGetValue(subjectId, out var subjectGrants))
+         {
+            return ValueTask.FromResult<MfaElevationGrant?>(null);
+         }
+
+         List<SubjectElevationKey>? expiredKeys = null;
+
+         foreach (var (key, grant) in subjectGrants)
          {
             if (grant.ExpiresAtUtc <= now)
             {
-               continue;
-            }
-
-            if (!string.Equals(key.TenantId, tenantKey, StringComparison.Ordinal)
-               || !string.Equals(key.SubjectId, subjectId, StringComparison.Ordinal))
-            {
+               expiredKeys ??= new List<SubjectElevationKey>(2);
+               expiredKeys.Add(key);
                continue;
             }
 
@@ -136,6 +202,28 @@ public sealed class InMemoryMfaElevationStore : IMfaElevationStore
                best = grant;
             }
          }
+
+         if (expiredKeys is not null)
+         {
+            for (var i = 0; i < expiredKeys.Count; i++)
+            {
+               if (subjectGrants.Remove(expiredKeys[i]))
+               {
+                  bucket.Count--;
+                  _totalCount--;
+               }
+            }
+
+            if (subjectGrants.Count == 0)
+            {
+               bucket.BySubject.Remove(subjectId);
+            }
+
+            if (bucket.Count == 0)
+            {
+               _tenants.Remove(tenantKey);
+            }
+         }
       }
 
       return ValueTask.FromResult(best);
@@ -149,28 +237,35 @@ public sealed class InMemoryMfaElevationStore : IMfaElevationStore
       PermissionScope? scope = null,
       CancellationToken ct = default)
    {
+      ct.ThrowIfCancellationRequested();
+
+      if (!string.IsNullOrEmpty(sessionId) && string.IsNullOrWhiteSpace(sessionId))
+      {
+         throw new ArgumentException("Session identifier cannot be whitespace.", nameof(sessionId));
+      }
+
       if (string.IsNullOrWhiteSpace(subjectId))
       {
          return ValueTask.FromResult(false);
       }
 
       var tenantKey = NormalizeTenant(tenantId);
-      var filterSession = !string.IsNullOrWhiteSpace(sessionId);
+      var filterSession = !string.IsNullOrEmpty(sessionId);
       var targetSession = filterSession ? sessionId! : string.Empty;
       var removed = false;
 
       lock (_gate)
       {
-         List<ElevationKey>? toRemove = null;
-
-         foreach (var key in _grants.Keys)
+         if (!_tenants.TryGetValue(tenantKey, out var bucket)
+            || !bucket.BySubject.TryGetValue(subjectId, out var subjectGrants))
          {
-            if (!string.Equals(key.TenantId, tenantKey, StringComparison.Ordinal)
-               || !string.Equals(key.SubjectId, subjectId, StringComparison.Ordinal))
-            {
-               continue;
-            }
+            return ValueTask.FromResult(false);
+         }
 
+         List<SubjectElevationKey>? toRemove = null;
+
+         foreach (var key in subjectGrants.Keys)
+         {
             if (filterSession && !string.Equals(key.SessionId, targetSession, StringComparison.Ordinal))
             {
                continue;
@@ -181,7 +276,7 @@ public sealed class InMemoryMfaElevationStore : IMfaElevationStore
                continue;
             }
 
-            toRemove ??= new List<ElevationKey>(2);
+            toRemove ??= new List<SubjectElevationKey>(2);
             toRemove.Add(key);
          }
 
@@ -189,7 +284,22 @@ public sealed class InMemoryMfaElevationStore : IMfaElevationStore
          {
             for (var i = 0; i < toRemove.Count; i++)
             {
-               removed |= _grants.Remove(toRemove[i]);
+               if (subjectGrants.Remove(toRemove[i]))
+               {
+                  bucket.Count--;
+                  _totalCount--;
+                  removed = true;
+               }
+            }
+
+            if (subjectGrants.Count == 0)
+            {
+               bucket.BySubject.Remove(subjectId);
+            }
+
+            if (bucket.Count == 0)
+            {
+               _tenants.Remove(tenantKey);
             }
          }
       }
@@ -197,52 +307,133 @@ public sealed class InMemoryMfaElevationStore : IMfaElevationStore
       return ValueTask.FromResult(removed);
    }
 
-   private void PruneExpiredLocked(DateTimeOffset now, bool force = false)
+   private void PruneExpiredLocked(DateTimeOffset now)
    {
-      if (!force && _grants.Count < 64)
-      {
-         return;
-      }
+      List<string>? emptyTenants = null;
 
-      List<ElevationKey>? expired = null;
-
-      foreach (var (key, grant) in _grants)
+      foreach (var (tenantKey, bucket) in _tenants)
       {
-         if (grant.ExpiresAtUtc <= now)
+         List<string>? emptySubjects = null;
+
+         foreach (var (subjectId, subjectGrants) in bucket.BySubject)
          {
-            expired ??= new List<ElevationKey>(8);
-            expired.Add(key);
+            List<SubjectElevationKey>? expiredKeys = null;
+
+            foreach (var (key, grant) in subjectGrants)
+            {
+               if (grant.ExpiresAtUtc <= now)
+               {
+                  expiredKeys ??= new List<SubjectElevationKey>(4);
+                  expiredKeys.Add(key);
+               }
+            }
+
+            if (expiredKeys is not null)
+            {
+               for (var i = 0; i < expiredKeys.Count; i++)
+               {
+                  if (subjectGrants.Remove(expiredKeys[i]))
+                  {
+                     bucket.Count--;
+                     _totalCount--;
+                  }
+               }
+
+               if (subjectGrants.Count == 0)
+               {
+                  emptySubjects ??= new List<string>(4);
+                  emptySubjects.Add(subjectId);
+               }
+            }
+         }
+
+         if (emptySubjects is not null)
+         {
+            for (var i = 0; i < emptySubjects.Count; i++)
+            {
+               bucket.BySubject.Remove(emptySubjects[i]);
+            }
+         }
+
+         if (bucket.Count == 0)
+         {
+            emptyTenants ??= new List<string>(2);
+            emptyTenants.Add(tenantKey);
          }
       }
 
-      if (expired is not null)
+      if (emptyTenants is not null)
       {
-         for (var i = 0; i < expired.Count; i++)
+         for (var i = 0; i < emptyTenants.Count; i++)
          {
-            _grants.Remove(expired[i]);
+            _tenants.Remove(emptyTenants[i]);
          }
       }
    }
 
-   private void EvictSoonestExpiringLocked()
+   private void EvictSoonestExpiringFairLocked(string insertingTenantKey)
    {
-      var hasVictim = false;
-      ElevationKey victimKey = default;
-      var earliestExpiry = DateTimeOffset.MaxValue;
+      string? victimTenantKey = null;
+      TenantElevationBucket? victimBucket = null;
+      var maxTenantCount = -1;
 
-      foreach (var (key, grant) in _grants)
+      foreach (var (tenantKey, bucket) in _tenants)
       {
-         if (!hasVictim || grant.ExpiresAtUtc < earliestExpiry)
+         if (bucket.Count == 0)
          {
-            victimKey = key;
-            earliestExpiry = grant.ExpiresAtUtc;
-            hasVictim = true;
+            continue;
+         }
+
+         if (bucket.Count > maxTenantCount
+            || (bucket.Count == maxTenantCount && string.Equals(tenantKey, insertingTenantKey, StringComparison.Ordinal)))
+         {
+            maxTenantCount = bucket.Count;
+            victimTenantKey = tenantKey;
+            victimBucket = bucket;
          }
       }
 
-      if (hasVictim)
+      if (victimTenantKey is not null && victimBucket is not null)
       {
-         _grants.Remove(victimKey);
+         EvictSoonestExpiringInTenantLocked(victimTenantKey, victimBucket);
+      }
+   }
+
+   private void EvictSoonestExpiringInTenantLocked(string tenantKey, TenantElevationBucket bucket)
+   {
+      var hasVictim = false;
+      var victimSubjectId = string.Empty;
+      SubjectElevationKey victimKey = default;
+      var earliestExpiry = DateTimeOffset.MaxValue;
+
+      foreach (var (subjectId, subjectGrants) in bucket.BySubject)
+      {
+         foreach (var (key, grant) in subjectGrants)
+         {
+            if (!hasVictim || grant.ExpiresAtUtc < earliestExpiry)
+            {
+               victimSubjectId = subjectId;
+               victimKey = key;
+               earliestExpiry = grant.ExpiresAtUtc;
+               hasVictim = true;
+            }
+         }
+      }
+
+      if (hasVictim && bucket.BySubject.TryGetValue(victimSubjectId, out var grants) && grants.Remove(victimKey))
+      {
+         bucket.Count--;
+         _totalCount--;
+
+         if (grants.Count == 0)
+         {
+            bucket.BySubject.Remove(victimSubjectId);
+         }
+
+         if (bucket.Count == 0)
+         {
+            _tenants.Remove(tenantKey);
+         }
       }
    }
 
@@ -298,18 +489,21 @@ public sealed class InMemoryMfaElevationStore : IMfaElevationStore
       }
    }
 
-   private readonly record struct ElevationKey(string TenantId, string SubjectId, string SessionId, string ScopeKey) : IEquatable<ElevationKey>
+   private sealed class TenantElevationBucket
    {
-      public bool Equals(ElevationKey other)
-         => string.Equals(TenantId, other.TenantId, StringComparison.Ordinal)
-            && string.Equals(SubjectId, other.SubjectId, StringComparison.Ordinal)
-            && string.Equals(SessionId, other.SessionId, StringComparison.Ordinal)
+      public Dictionary<string, Dictionary<SubjectElevationKey, MfaElevationGrant>> BySubject { get; } = new(StringComparer.Ordinal);
+
+      public int Count { get; set; }
+   }
+
+   private readonly record struct SubjectElevationKey(string SessionId, string ScopeKey) : IEquatable<SubjectElevationKey>
+   {
+      public bool Equals(SubjectElevationKey other)
+         => string.Equals(SessionId, other.SessionId, StringComparison.Ordinal)
             && string.Equals(ScopeKey, other.ScopeKey, StringComparison.Ordinal);
 
       public override int GetHashCode()
          => HashCode.Combine(
-            StringComparer.Ordinal.GetHashCode(TenantId),
-            StringComparer.Ordinal.GetHashCode(SubjectId),
             StringComparer.Ordinal.GetHashCode(SessionId),
             StringComparer.Ordinal.GetHashCode(ScopeKey));
    }

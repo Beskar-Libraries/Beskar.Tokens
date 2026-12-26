@@ -85,6 +85,22 @@ public sealed class ScopedPermissionEvaluator<TMask> : IScopedPermissionEvaluato
          };
       }
 
+      if (!string.IsNullOrEmpty(request.TargetTenantId)
+         && !string.Equals(request.TenantId, request.TargetTenantId, StringComparison.Ordinal))
+      {
+         return new PermissionEvaluationRequest<TMask>
+         {
+            IsAuthenticated = true,
+            SubjectId = request.SubjectId,
+            TenantId = request.TenantId,
+            TargetTenantId = request.TargetTenantId,
+            RequiredMask = request.RequiredMask,
+            Mode = request.Mode,
+            Resource = request.Resource,
+            Action = request.Action
+         };
+      }
+
       var scopeHierarchy = request.ScopeHierarchy is { Length: > 0 }
          ? request.ScopeHierarchy
          : [PermissionScope.Global];
@@ -129,7 +145,12 @@ public sealed class ScopedPermissionEvaluator<TMask> : IScopedPermissionEvaluato
       {
          combinedGrants = combinedGrants.Union(request.EmbeddedPermissionMask.Value);
       }
-      else if (combinedGrants.IsEmpty && hasExplicitScopes)
+      else if (request.TreatTokenScopesAsGrants
+         && request.AttenuateByTokenScopes
+         && hasExplicitScopes
+         && tokenRoles.Length == 0
+         && memberships.RoleNames.Length == 0
+         && combinedGrants.IsEmpty)
       {
          combinedGrants = scopeMask;
       }

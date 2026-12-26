@@ -13,9 +13,13 @@ namespace Beskar.Permissions;
 public sealed class InMemorySubjectPermissionOverrideStore<TMask> : ISubjectPermissionOverrideStore<TMask>
    where TMask : struct, IPermissionMask<TMask>
 {
+   private const int MinPruneThreshold = 64;
+
    private readonly Lock _gate = new();
    private readonly TimeProvider _timeProvider;
    private readonly Dictionary<OverrideKey, OverrideEntry> _entries = [];
+   private int _timedEntryCount;
+   private int _nextPruneThreshold = MinPruneThreshold;
    private long _revision;
 
    /// <summary>Initializes a new <see cref="InMemorySubjectPermissionOverrideStore{TMask}"/>.</summary>
@@ -103,6 +107,7 @@ public sealed class InMemorySubjectPermissionOverrideStore<TMask> : ISubjectPerm
                   if (entry.ExpiresAtUtc.HasValue && entry.ExpiresAtUtc.Value <= now)
                   {
                      _entries.Remove(key);
+                     _timedEntryCount--;
                      continue;
                   }
 
@@ -130,6 +135,7 @@ public sealed class InMemorySubjectPermissionOverrideStore<TMask> : ISubjectPerm
                   if (entry.ExpiresAtUtc.HasValue && entry.ExpiresAtUtc.Value <= now)
                   {
                      _entries.Remove(key);
+                     _timedEntryCount--;
                      continue;
                   }
 
@@ -157,6 +163,13 @@ public sealed class InMemorySubjectPermissionOverrideStore<TMask> : ISubjectPerm
       ct.ThrowIfCancellationRequested();
       ValidateIdentifier(principalId, nameof(principalId));
 
+      var tenantKey = NormalizeTenant(tenantId);
+
+      if (tenantKey.Length > 0)
+      {
+         ValidateIdentifier(tenantKey, nameof(tenantId));
+      }
+
       var now = _timeProvider.GetUtcNow();
 
       if (expiresAtUtc.HasValue && expiresAtUtc.Value <= now)
@@ -164,18 +177,35 @@ public sealed class InMemorySubjectPermissionOverrideStore<TMask> : ISubjectPerm
          throw new ArgumentOutOfRangeException(nameof(expiresAtUtc), "Permission override expiry must be in the future.");
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
       var key = new OverrideKey(tenantKey, kind, principalId, scope.Value);
 
       lock (_gate)
       {
          if (additionalGrants.IsEmpty && explicitDenies.IsEmpty)
          {
-            _entries.Remove(key);
+            if (_entries.Remove(key, out var removedEntry) && removedEntry.ExpiresAtUtc.HasValue)
+            {
+               _timedEntryCount--;
+            }
          }
          else
          {
+            var hadTimed = _entries.TryGetValue(key, out var existingEntry) && existingEntry.ExpiresAtUtc.HasValue;
             _entries[key] = new OverrideEntry(additionalGrants, explicitDenies, expiresAtUtc, reason);
+
+            if (!hadTimed && expiresAtUtc.HasValue)
+            {
+               _timedEntryCount++;
+            }
+            else if (hadTimed && !expiresAtUtc.HasValue)
+            {
+               _timedEntryCount--;
+            }
+
+            if (_timedEntryCount >= _nextPruneThreshold)
+            {
+               PruneExpiredLocked(now);
+            }
          }
       }
 
@@ -202,7 +232,12 @@ public sealed class InMemorySubjectPermissionOverrideStore<TMask> : ISubjectPerm
 
       lock (_gate)
       {
-         removed = _entries.Remove(new OverrideKey(tenantKey, kind, principalId, scope.Value));
+         removed = _entries.Remove(new OverrideKey(tenantKey, kind, principalId, scope.Value), out var removedEntry);
+
+         if (removed && removedEntry.ExpiresAtUtc.HasValue)
+         {
+            _timedEntryCount--;
+         }
       }
 
       if (removed)
@@ -211,6 +246,41 @@ public sealed class InMemorySubjectPermissionOverrideStore<TMask> : ISubjectPerm
       }
 
       return ValueTask.FromResult(removed);
+   }
+
+   private void PruneExpiredLocked(DateTimeOffset now)
+   {
+      List<OverrideKey>? expired = null;
+      var activeTimed = 0;
+
+      foreach (var pair in _entries)
+      {
+         if (!pair.Value.ExpiresAtUtc.HasValue)
+         {
+            continue;
+         }
+
+         if (pair.Value.ExpiresAtUtc.Value <= now)
+         {
+            expired ??= new List<OverrideKey>(8);
+            expired.Add(pair.Key);
+         }
+         else
+         {
+            activeTimed++;
+         }
+      }
+
+      if (expired is not null)
+      {
+         for (var i = 0; i < expired.Count; i++)
+         {
+            _entries.Remove(expired[i]);
+         }
+      }
+
+      _timedEntryCount = activeTimed;
+      _nextPruneThreshold = Math.Max(MinPruneThreshold, activeTimed * 2);
    }
 
    private static List<string> BuildEffectiveScopeList(ReadOnlySpan<PermissionScope> scopeHierarchy)
