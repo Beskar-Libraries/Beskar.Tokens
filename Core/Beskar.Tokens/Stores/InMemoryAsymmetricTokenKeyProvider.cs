@@ -2111,7 +2111,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             transferred = true;
             return new(entry);
          }
-         catch (CryptographicException)
+         catch (Exception ex) when (ex is CryptographicException or ArgumentException)
          {
             return new(TokenError.Create(TokenErrorCode.InvalidPayload, $"JWK AKP '{alg}' public key material is invalid."));
          }
@@ -2235,7 +2235,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             transferred = true;
             return new(entry);
          }
-         catch (CryptographicException)
+         catch (Exception ex) when (ex is CryptographicException or PlatformNotSupportedException or ArgumentException)
          {
             return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWK EC public key point is invalid."));
          }
@@ -2319,7 +2319,7 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             transferred = true;
             return new(entry);
          }
-         catch (CryptographicException)
+         catch (Exception ex) when (ex is CryptographicException or PlatformNotSupportedException or ArgumentException)
          {
             return new(TokenError.Create(TokenErrorCode.InvalidPayload, "JWK RSA public key parameters are invalid."));
          }

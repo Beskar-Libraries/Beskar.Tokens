@@ -10,6 +10,8 @@ namespace Beskar.Permissions.Generator.Tests;
 
 internal static class GeneratorTestHarness
 {
+   private static readonly List<MetadataReference> CachedReferences = CollectMetadataReferences();
+
    public static CSharpCompilation CreateCompilation(
       string[] sources,
       NullableContextOptions nullableOptions = NullableContextOptions.Enable)
@@ -22,8 +24,6 @@ internal static class GeneratorTestHarness
          trees[i] = CSharpSyntaxTree.ParseText(sources[i], parseOptions, path: $"Source{i}.cs");
       }
 
-      var references = CollectMetadataReferences();
-
       var options = new CSharpCompilationOptions(
          OutputKind.DynamicallyLinkedLibrary,
          nullableContextOptions: nullableOptions);
@@ -31,7 +31,7 @@ internal static class GeneratorTestHarness
       return CSharpCompilation.Create(
          assemblyName: "PermissionsGeneratorTestAssembly",
          syntaxTrees: trees,
-         references: references,
+         references: CachedReferences,
          options: options);
    }
 

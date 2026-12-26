@@ -312,6 +312,21 @@ internal static class StrictJsonClaimsCodec
          return false;
       }
 
+      var month = ((value[5] - '0') * 10) + (value[6] - '0');
+      var day = ((value[8] - '0') * 10) + (value[9] - '0');
+      var hour = ((value[11] - '0') * 10) + (value[12] - '0');
+      var minute = ((value[14] - '0') * 10) + (value[15] - '0');
+      var second = ((value[17] - '0') * 10) + (value[18] - '0');
+
+      if (month is < 1 or > 12
+         || day is < 1 or > 31
+         || hour > 23
+         || minute > 59
+         || second > 59)
+      {
+         return false;
+      }
+
       var pos = 19;
 
       if (pos < value.Length && value[pos] == '.')
@@ -347,7 +362,9 @@ internal static class StrictJsonClaimsCodec
          && value[pos + 3] == ':'
          && IsAsciiDigit(value[pos + 4]) && IsAsciiDigit(value[pos + 5]))
       {
-         return true;
+         var offsetHour = ((value[pos + 1] - '0') * 10) + (value[pos + 2] - '0');
+         var offsetMinute = ((value[pos + 4] - '0') * 10) + (value[pos + 5] - '0');
+         return offsetHour <= 23 && offsetMinute <= 59;
       }
 
       return false;
