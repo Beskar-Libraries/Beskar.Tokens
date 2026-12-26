@@ -7,8 +7,19 @@ namespace Beskar.Permissions.EntityFrameworkCore;
 /// Ready-to-use <see cref="DbContext"/> hosting all <c>Beskar.Permissions</c> tables
 /// (roles, groups, memberships, role assignments, overrides, and persisted step-up MFA elevations).
 /// </summary>
-public class BeskarPermissionsDbContext(DbContextOptions<BeskarPermissionsDbContext> options) : DbContext(options)
+public class BeskarPermissionsDbContext : DbContext
 {
+   /// <summary>Initializes a new <see cref="BeskarPermissionsDbContext"/>.</summary>
+   public BeskarPermissionsDbContext(DbContextOptions<BeskarPermissionsDbContext> options)
+      : base(options)
+   {
+   }
+
+   /// <summary>Initializes a derived <see cref="BeskarPermissionsDbContext"/> with subclass-typed options.</summary>
+   protected BeskarPermissionsDbContext(DbContextOptions options)
+      : base(options)
+   {
+   }
    /// <summary>Gets the dynamic and tenant-overridden role definitions set.</summary>
    public DbSet<PermissionRoleEntity> PermissionRoles => Set<PermissionRoleEntity>();
 

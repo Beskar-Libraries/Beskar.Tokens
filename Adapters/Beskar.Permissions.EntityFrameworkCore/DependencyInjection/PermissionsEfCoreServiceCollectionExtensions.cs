@@ -74,12 +74,12 @@ public static class PermissionsEfCoreServiceCollectionExtensions
          services.Replace(ServiceDescriptor.Singleton<ISubjectPermissionOverrideStore<TMask>>(static sp =>
             sp.GetRequiredService<EfCoreSubjectPermissionOverrideStore<TMask, TDbContext>>()));
 
-         services.TryAddSingleton<PermissionPolicyEngine<TMask>>(sp =>
+         services.Replace(ServiceDescriptor.Singleton<PermissionPolicyEngine<TMask>>(sp =>
             new PermissionPolicyEngine<TMask>(
                sp.GetRequiredService<IPermissionCatalog<TMask>>(),
                sp.GetService<TimeProvider>(),
                sp.GetService<IPermissionAuditObserver>(),
-               auditAllowedChecks));
+               auditAllowedChecks)));
 
          services.Replace(ServiceDescriptor.Singleton<IScopedPermissionEvaluator<TMask>>(static sp =>
             new ScopedPermissionEvaluator<TMask>(

@@ -176,6 +176,14 @@ public sealed class DeepSecurityAndConcurrencyTests
       await Assert.That(validatedNonFinite.Failed).IsFalse();
       await Assert.That(validatedNonFinite.Success!.CustomClaims.Length).IsEqualTo(2);
 
+      var nanClaim = validatedNonFinite.Success.CustomClaims.Single(static c => c.Name == "nanClaim");
+      var infClaim = validatedNonFinite.Success.CustomClaims.Single(static c => c.Name == "infClaim");
+
+      await Assert.That(nanClaim.Value).IsEqualTo("NaN");
+      await Assert.That(nanClaim.Kind).IsEqualTo(TokenClaimValueKind.String);
+      await Assert.That(infClaim.Value).IsEqualTo("Infinity");
+      await Assert.That(infClaim.Kind).IsEqualTo(TokenClaimValueKind.String);
+
       var pasetoNumericExp = EncryptRawPasetoV4Local(
          symKey,
          "{\"sub\":\"u1\",\"exp\":1900000000}",
@@ -624,6 +632,44 @@ public sealed class DeepSecurityAndConcurrencyTests
             await Assert.That(serialized.Contains(secretsToExclude[s], StringComparison.Ordinal)).IsFalse();
          }
       }
+
+      var orderedSink = new OrderedBlockingAuditSink();
+      var burstServices = new ServiceCollection();
+      burstServices.AddBeskarAudit(static o => o.HashChainMode = AuditHashChainMode.InRecorder);
+      burstServices.AddSingleton<IAuditSink>(orderedSink);
+
+      await using var burstProvider = burstServices.BuildServiceProvider();
+      var burstRecorder = burstProvider.GetRequiredService<IAuditRecorder>();
+
+      await using var burstAuditSink = new BeskarTokensAuditSink(
+         burstRecorder,
+         new TokenAuditOptions
+         {
+            AuditSuccessfulValidations = true,
+            MaxQueuedEvents = 128
+         });
+
+      var burstJwt = new JwtTokenService(sym, auditSink: burstAuditSink, timeProvider: clock);
+      burstJwt.Validate("bad.jwt.token".AsSpan());
+      await orderedSink.WaitUntilEnteredAsync(TimeSpan.FromSeconds(5));
+
+      for (var i = 0; i < 40; i++)
+      {
+         burstJwt.Validate("bad.jwt.token".AsSpan());
+      }
+
+      burstJwt.Validate(issuedJwt.AsSpan());
+      burstJwt.Validate(issuedJwt.AsSpan());
+
+      orderedSink.Release();
+      await burstAuditSink.FlushAsync();
+
+      var recordedCodes = orderedSink.SnapshotEventCodes();
+      var firstRoutineIndex = Array.IndexOf(recordedCodes, "auth.JwtValidated");
+
+      await Assert.That(recordedCodes.Length).IsEqualTo(43);
+      await Assert.That(firstRoutineIndex).IsGreaterThanOrEqualTo(0);
+      await Assert.That(firstRoutineIndex).IsLessThanOrEqualTo(32);
    }
 
    [Test]

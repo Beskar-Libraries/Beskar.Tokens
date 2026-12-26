@@ -12,6 +12,8 @@ public sealed class PermissionRoleEntityConfiguration : IEntityTypeConfiguration
    /// <inheritdoc />
    public void Configure(EntityTypeBuilder<PermissionRoleEntity> builder)
    {
+      builder.Metadata.SetAnnotation("Relational:TableName", "PermissionRoles");
+
       builder.HasKey(static e => new { e.PermissionSet, e.TenantId, e.NormalizedRoleName });
 
       builder.Property(static e => e.PermissionSet).IsRequired().HasMaxLength(128);

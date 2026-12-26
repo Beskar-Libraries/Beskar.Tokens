@@ -12,6 +12,8 @@ public sealed class PermissionGroupEntityConfiguration : IEntityTypeConfiguratio
    /// <inheritdoc />
    public void Configure(EntityTypeBuilder<PermissionGroupEntity> builder)
    {
+      builder.Metadata.SetAnnotation("Relational:TableName", "PermissionGroups");
+
       builder.HasKey(static e => new { e.TenantId, e.GroupId });
 
       builder.Property(static e => e.TenantId).IsRequired().HasMaxLength(128);

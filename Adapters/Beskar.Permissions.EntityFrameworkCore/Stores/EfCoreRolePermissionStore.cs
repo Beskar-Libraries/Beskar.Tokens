@@ -15,13 +15,16 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
    where TMask : struct, IPermissionMask<TMask>
    where TDbContext : DbContext
 {
+   private const int MaxUpsertConflictRetries = 3;
+
    private readonly IDbContextFactory<TDbContext> _contextFactory;
    private readonly IPermissionCatalog<TMask> _catalog;
    private readonly string _permissionSet;
    private readonly TimeProvider _timeProvider;
-   private readonly Lock _syncGate = new();
+   private readonly SemaphoreSlim _writeRefreshGate = new(1, 1);
    private volatile InMemoryRolePermissionStore<TMask> _mirror;
    private volatile bool _hydrated;
+   private long _revision;
 
    /// <summary>Initializes a new <see cref="EfCoreRolePermissionStore{TMask, TDbContext}"/>.</summary>
    public EfCoreRolePermissionStore(
@@ -33,9 +36,14 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       ArgumentNullException.ThrowIfNull(contextFactory);
       ArgumentNullException.ThrowIfNull(catalog);
 
+      var resolvedPermissionSet = string.IsNullOrWhiteSpace(permissionSetName)
+         ? typeof(TMask).FullName ?? typeof(TMask).Name
+         : permissionSetName.Trim();
+      ValidateIdentifier(resolvedPermissionSet, nameof(permissionSetName));
+
       _contextFactory = contextFactory;
       _catalog = catalog;
-      _permissionSet = string.IsNullOrWhiteSpace(permissionSetName) ? typeof(TMask).Name : permissionSetName.Trim();
+      _permissionSet = resolvedPermissionSet;
       _timeProvider = timeProvider ?? TimeProvider.System;
       _mirror = new InMemoryRolePermissionStore<TMask>(catalog);
    }
@@ -49,7 +57,7 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       get
       {
          EnsureHydrated();
-         return _mirror.Revision;
+         return Volatile.Read(ref _revision);
       }
    }
 
@@ -88,51 +96,69 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
    /// <inheritdoc />
    public void SetRole(string roleName, TMask mask, string? tenantId = null, TMask explicitDenyMask = default)
    {
-      ArgumentException.ThrowIfNullOrWhiteSpace(roleName);
-      EnsureHydrated();
-
-      var trimmedRole = roleName.Trim();
-      var normalizedRole = trimmedRole.ToUpperInvariant();
-      var tenantKey = string.IsNullOrEmpty(tenantId) ? string.Empty : tenantId;
+      var (trimmedRole, normalizedRole) = ValidateRoleName(roleName);
+      var tenantKey = NormalizeTenant(tenantId);
+      var normalizedTenant = string.IsNullOrEmpty(tenantKey) ? null : tenantKey;
       var allowCompact = mask.Except(explicitDenyMask).ToCompactString();
       var denyCompact = explicitDenyMask.ToCompactString();
       var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
 
-      using (var db = _contextFactory.CreateDbContext())
+      _writeRefreshGate.Wait();
+
+      try
       {
-         var set = db.Set<PermissionRoleEntity>();
-         var existingRows = set
-            .Where(e => e.PermissionSet == _permissionSet
-               && e.TenantId == tenantKey
-               && e.NormalizedRoleName == normalizedRole)
-            .ToList();
-         var existing = FindMatchingRole(existingRows, _permissionSet, tenantKey, normalizedRole);
+         EnsureHydratedUnderGate();
 
-         if (existing is null)
+         for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
          {
-            set.Add(new PermissionRoleEntity
+            using var db = _contextFactory.CreateDbContext();
+            var set = db.Set<PermissionRoleEntity>();
+            var existingRows = set
+               .Where(e => e.PermissionSet == _permissionSet
+                  && e.TenantId == tenantKey
+                  && e.NormalizedRoleName == normalizedRole)
+               .ToList();
+            var existing = FindMatchingRole(existingRows, _permissionSet, tenantKey, normalizedRole);
+
+            if (existing is null)
             {
-               PermissionSet = _permissionSet,
-               TenantId = tenantKey,
-               RoleName = trimmedRole,
-               NormalizedRoleName = normalizedRole,
-               AllowMaskCompact = allowCompact,
-               DenyMaskCompact = denyCompact,
-               UpdatedAtUtcTicks = nowTicks
-            });
-         }
-         else
-         {
-            existing.RoleName = trimmedRole;
-            existing.AllowMaskCompact = allowCompact;
-            existing.DenyMaskCompact = denyCompact;
-            existing.UpdatedAtUtcTicks = nowTicks;
+               set.Add(new PermissionRoleEntity
+               {
+                  PermissionSet = _permissionSet,
+                  TenantId = tenantKey,
+                  RoleName = trimmedRole,
+                  NormalizedRoleName = normalizedRole,
+                  AllowMaskCompact = allowCompact,
+                  DenyMaskCompact = denyCompact,
+                  UpdatedAtUtcTicks = nowTicks
+               });
+            }
+            else
+            {
+               existing.RoleName = trimmedRole;
+               existing.AllowMaskCompact = allowCompact;
+               existing.DenyMaskCompact = denyCompact;
+               existing.UpdatedAtUtcTicks = nowTicks;
+            }
+
+            try
+            {
+               db.SaveChanges();
+               break;
+            }
+            catch (DbUpdateException) when (attempt < MaxUpsertConflictRetries - 1)
+            {
+               continue;
+            }
          }
 
-         db.SaveChanges();
+         _mirror.SetRole(trimmedRole, mask, normalizedTenant, explicitDenyMask);
+         Interlocked.Increment(ref _revision);
       }
-
-      _mirror.SetRole(trimmedRole, mask, tenantId, explicitDenyMask);
+      finally
+      {
+         _writeRefreshGate.Release();
+      }
    }
 
    /// <summary>Asynchronously persists a dynamic or tenant-overridden role definition to EF Core and updates the read mirror.</summary>
@@ -143,140 +169,227 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       TMask explicitDenyMask = default,
       CancellationToken ct = default)
    {
-      ArgumentException.ThrowIfNullOrWhiteSpace(roleName);
-      await EnsureHydratedAsync(ct).ConfigureAwait(false);
-
-      var trimmedRole = roleName.Trim();
-      var normalizedRole = trimmedRole.ToUpperInvariant();
-      var tenantKey = string.IsNullOrEmpty(tenantId) ? string.Empty : tenantId;
+      var (trimmedRole, normalizedRole) = ValidateRoleName(roleName);
+      var tenantKey = NormalizeTenant(tenantId);
+      var normalizedTenant = string.IsNullOrEmpty(tenantKey) ? null : tenantKey;
       var allowCompact = mask.Except(explicitDenyMask).ToCompactString();
       var denyCompact = explicitDenyMask.ToCompactString();
       var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
 
-      await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-      var set = db.Set<PermissionRoleEntity>();
-      var existingRows = await set
-         .Where(e => e.PermissionSet == _permissionSet
-            && e.TenantId == tenantKey
-            && e.NormalizedRoleName == normalizedRole)
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
-      var existing = FindMatchingRole(existingRows, _permissionSet, tenantKey, normalizedRole);
+      await _writeRefreshGate.WaitAsync(ct).ConfigureAwait(false);
 
-      if (existing is null)
+      try
       {
-         set.Add(new PermissionRoleEntity
+         await EnsureHydratedUnderGateAsync(ct).ConfigureAwait(false);
+
+         for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
          {
-            PermissionSet = _permissionSet,
-            TenantId = tenantKey,
-            RoleName = trimmedRole,
-            NormalizedRoleName = normalizedRole,
-            AllowMaskCompact = allowCompact,
-            DenyMaskCompact = denyCompact,
-            UpdatedAtUtcTicks = nowTicks
-         });
-      }
-      else
-      {
-         existing.RoleName = trimmedRole;
-         existing.AllowMaskCompact = allowCompact;
-         existing.DenyMaskCompact = denyCompact;
-         existing.UpdatedAtUtcTicks = nowTicks;
-      }
+            await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            var set = db.Set<PermissionRoleEntity>();
+            var existingRows = await set
+               .Where(e => e.PermissionSet == _permissionSet
+                  && e.TenantId == tenantKey
+                  && e.NormalizedRoleName == normalizedRole)
+               .ToListAsync(ct)
+               .ConfigureAwait(false);
+            var existing = FindMatchingRole(existingRows, _permissionSet, tenantKey, normalizedRole);
 
-      await db.SaveChangesAsync(ct).ConfigureAwait(false);
-      _mirror.SetRole(trimmedRole, mask, tenantId, explicitDenyMask);
+            if (existing is null)
+            {
+               set.Add(new PermissionRoleEntity
+               {
+                  PermissionSet = _permissionSet,
+                  TenantId = tenantKey,
+                  RoleName = trimmedRole,
+                  NormalizedRoleName = normalizedRole,
+                  AllowMaskCompact = allowCompact,
+                  DenyMaskCompact = denyCompact,
+                  UpdatedAtUtcTicks = nowTicks
+               });
+            }
+            else
+            {
+               existing.RoleName = trimmedRole;
+               existing.AllowMaskCompact = allowCompact;
+               existing.DenyMaskCompact = denyCompact;
+               existing.UpdatedAtUtcTicks = nowTicks;
+            }
+
+            try
+            {
+               await db.SaveChangesAsync(ct).ConfigureAwait(false);
+               break;
+            }
+            catch (DbUpdateException) when (attempt < MaxUpsertConflictRetries - 1)
+            {
+               continue;
+            }
+         }
+
+         _mirror.SetRole(trimmedRole, mask, normalizedTenant, explicitDenyMask);
+         Interlocked.Increment(ref _revision);
+      }
+      finally
+      {
+         _writeRefreshGate.Release();
+      }
    }
 
    /// <inheritdoc />
    public bool RemoveRole(string roleName, string? tenantId = null)
    {
+      var tenantKey = NormalizeTenant(tenantId);
+
       if (string.IsNullOrWhiteSpace(roleName))
       {
          return false;
       }
 
-      EnsureHydrated();
-
       var trimmedRole = roleName.Trim();
       var normalizedRole = trimmedRole.ToUpperInvariant();
-      var tenantKey = string.IsNullOrEmpty(tenantId) ? string.Empty : tenantId;
-      var removedFromDb = false;
+      var normalizedTenant = string.IsNullOrEmpty(tenantKey) ? null : tenantKey;
 
-      using (var db = _contextFactory.CreateDbContext())
+      _writeRefreshGate.Wait();
+
+      try
       {
-         var set = db.Set<PermissionRoleEntity>();
-         var existingRows = set
-            .Where(e => e.PermissionSet == _permissionSet
-               && e.TenantId == tenantKey
-               && e.NormalizedRoleName == normalizedRole)
-            .ToList();
-         var existing = FindMatchingRole(existingRows, _permissionSet, tenantKey, normalizedRole);
+         EnsureHydratedUnderGate();
 
-         if (existing is not null)
+         var removedFromDb = false;
+
+         for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
          {
-            set.Remove(existing);
-            db.SaveChanges();
-            removedFromDb = true;
-         }
-      }
+            using var db = _contextFactory.CreateDbContext();
+            var set = db.Set<PermissionRoleEntity>();
+            var existingRows = set
+               .Where(e => e.PermissionSet == _permissionSet
+                  && e.TenantId == tenantKey
+                  && e.NormalizedRoleName == normalizedRole)
+               .ToList();
+            var existing = FindMatchingRole(existingRows, _permissionSet, tenantKey, normalizedRole);
 
-      var removedFromMirror = _mirror.RemoveRole(trimmedRole, tenantId);
-      return removedFromDb || removedFromMirror;
+            if (existing is null)
+            {
+               break;
+            }
+
+            set.Remove(existing);
+
+            try
+            {
+               db.SaveChanges();
+               removedFromDb = true;
+               break;
+            }
+            catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
+            {
+               continue;
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+               break;
+            }
+         }
+
+         var removedFromMirror = _mirror.RemoveRole(trimmedRole, normalizedTenant);
+
+         if (removedFromDb || removedFromMirror)
+         {
+            Interlocked.Increment(ref _revision);
+         }
+
+         return removedFromDb || removedFromMirror;
+      }
+      finally
+      {
+         _writeRefreshGate.Release();
+      }
    }
 
    /// <summary>Asynchronously removes a dynamic or tenant-overridden role from EF Core and updates the read mirror.</summary>
    public async ValueTask<bool> RemoveRoleAsync(string roleName, string? tenantId = null, CancellationToken ct = default)
    {
+      var tenantKey = NormalizeTenant(tenantId);
+
       if (string.IsNullOrWhiteSpace(roleName))
       {
          return false;
       }
 
-      await EnsureHydratedAsync(ct).ConfigureAwait(false);
-
       var trimmedRole = roleName.Trim();
       var normalizedRole = trimmedRole.ToUpperInvariant();
-      var tenantKey = string.IsNullOrEmpty(tenantId) ? string.Empty : tenantId;
-      var removedFromDb = false;
+      var normalizedTenant = string.IsNullOrEmpty(tenantKey) ? null : tenantKey;
 
-      await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-      var set = db.Set<PermissionRoleEntity>();
-      var existingRows = await set
-         .Where(e => e.PermissionSet == _permissionSet
-            && e.TenantId == tenantKey
-            && e.NormalizedRoleName == normalizedRole)
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
-      var existing = FindMatchingRole(existingRows, _permissionSet, tenantKey, normalizedRole);
+      await _writeRefreshGate.WaitAsync(ct).ConfigureAwait(false);
 
-      if (existing is not null)
+      try
       {
-         set.Remove(existing);
-         await db.SaveChangesAsync(ct).ConfigureAwait(false);
-         removedFromDb = true;
-      }
+         await EnsureHydratedUnderGateAsync(ct).ConfigureAwait(false);
 
-      var removedFromMirror = _mirror.RemoveRole(trimmedRole, tenantId);
-      return removedFromDb || removedFromMirror;
+         var removedFromDb = false;
+
+         for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
+         {
+            await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            var set = db.Set<PermissionRoleEntity>();
+            var existingRows = await set
+               .Where(e => e.PermissionSet == _permissionSet
+                  && e.TenantId == tenantKey
+                  && e.NormalizedRoleName == normalizedRole)
+               .ToListAsync(ct)
+               .ConfigureAwait(false);
+            var existing = FindMatchingRole(existingRows, _permissionSet, tenantKey, normalizedRole);
+
+            if (existing is null)
+            {
+               break;
+            }
+
+            set.Remove(existing);
+
+            try
+            {
+               await db.SaveChangesAsync(ct).ConfigureAwait(false);
+               removedFromDb = true;
+               break;
+            }
+            catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
+            {
+               continue;
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+               break;
+            }
+         }
+
+         var removedFromMirror = _mirror.RemoveRole(trimmedRole, normalizedTenant);
+
+         if (removedFromDb || removedFromMirror)
+         {
+            Interlocked.Increment(ref _revision);
+         }
+
+         return removedFromDb || removedFromMirror;
+      }
+      finally
+      {
+         _writeRefreshGate.Release();
+      }
    }
 
    /// <summary>Reloads all persisted role overrides for this permission set from EF Core into a fresh atomic mirror.</summary>
    public async ValueTask RefreshAsync(CancellationToken ct = default)
    {
-      await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-      var rows = await db.Set<PermissionRoleEntity>()
-         .AsNoTracking()
-         .Where(e => e.PermissionSet == _permissionSet)
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
+      await _writeRefreshGate.WaitAsync(ct).ConfigureAwait(false);
 
-      var fresh = BuildMirrorFromRows(rows);
-
-      lock (_syncGate)
+      try
       {
-         _mirror = fresh;
-         _hydrated = true;
+         await RefreshUnderGateAsync(ct).ConfigureAwait(false);
+      }
+      finally
+      {
+         _writeRefreshGate.Release();
       }
    }
 
@@ -287,32 +400,59 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
          return;
       }
 
-      lock (_syncGate)
+      _writeRefreshGate.Wait();
+
+      try
       {
-         if (_hydrated)
-         {
-            return;
-         }
-
-         using var db = _contextFactory.CreateDbContext();
-         var rows = db.Set<PermissionRoleEntity>()
-            .AsNoTracking()
-            .Where(e => e.PermissionSet == _permissionSet)
-            .ToList();
-
-         _mirror = BuildMirrorFromRows(rows);
-         _hydrated = true;
+         EnsureHydratedUnderGate();
+      }
+      finally
+      {
+         _writeRefreshGate.Release();
       }
    }
 
-   private async ValueTask EnsureHydratedAsync(CancellationToken ct)
+   private void EnsureHydratedUnderGate()
    {
       if (_hydrated)
       {
          return;
       }
 
-      await RefreshAsync(ct).ConfigureAwait(false);
+      using var db = _contextFactory.CreateDbContext();
+      var rows = db.Set<PermissionRoleEntity>()
+         .AsNoTracking()
+         .Where(e => e.PermissionSet == _permissionSet)
+         .ToList();
+
+      _mirror = BuildMirrorFromRows(rows);
+      Interlocked.Increment(ref _revision);
+      _hydrated = true;
+   }
+
+   private async ValueTask EnsureHydratedUnderGateAsync(CancellationToken ct)
+   {
+      if (_hydrated)
+      {
+         return;
+      }
+
+      await RefreshUnderGateAsync(ct).ConfigureAwait(false);
+   }
+
+   private async ValueTask RefreshUnderGateAsync(CancellationToken ct)
+   {
+      await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+      var rows = await db.Set<PermissionRoleEntity>()
+         .AsNoTracking()
+         .Where(e => e.PermissionSet == _permissionSet)
+         .ToListAsync(ct)
+         .ConfigureAwait(false);
+
+      var fresh = BuildMirrorFromRows(rows);
+      _mirror = fresh;
+      Interlocked.Increment(ref _revision);
+      _hydrated = true;
    }
 
    private InMemoryRolePermissionStore<TMask> BuildMirrorFromRows(List<PermissionRoleEntity> rows)
@@ -369,5 +509,49 @@ public sealed class EfCoreRolePermissionStore<TMask, TDbContext> : IRolePermissi
       }
 
       return TMask.TryParse(raw.AsSpan(), CultureInfo.InvariantCulture, out mask);
+   }
+
+   private static string NormalizeTenant(string? tenantId)
+   {
+      if (string.IsNullOrEmpty(tenantId))
+      {
+         return string.Empty;
+      }
+
+      ValidateIdentifier(tenantId, nameof(tenantId));
+      return tenantId;
+   }
+
+   private static (string TrimmedRole, string NormalizedRole) ValidateRoleName(string roleName)
+   {
+      ArgumentException.ThrowIfNullOrWhiteSpace(roleName);
+      var trimmed = roleName.Trim();
+      ValidateIdentifier(trimmed, nameof(roleName));
+      var normalized = trimmed.ToUpperInvariant();
+
+      if (normalized.Length > 128)
+      {
+         throw new ArgumentException("Normalized role name exceeds 128 characters.", nameof(roleName));
+      }
+
+      return (trimmed, normalized);
+   }
+
+   private static void ValidateIdentifier(string value, string paramName)
+   {
+      ArgumentException.ThrowIfNullOrWhiteSpace(value, paramName);
+
+      if (value.Length > 128)
+      {
+         throw new ArgumentException("Identifier exceeds 128 characters.", paramName);
+      }
+
+      for (var i = 0; i < value.Length; i++)
+      {
+         if (char.IsControl(value[i]))
+         {
+            throw new ArgumentException("Identifier cannot contain control characters.", paramName);
+         }
+      }
    }
 }

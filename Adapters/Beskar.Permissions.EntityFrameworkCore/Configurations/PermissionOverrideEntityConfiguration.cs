@@ -12,6 +12,8 @@ public sealed class PermissionOverrideEntityConfiguration : IEntityTypeConfigura
    /// <inheritdoc />
    public void Configure(EntityTypeBuilder<PermissionOverrideEntity> builder)
    {
+      builder.Metadata.SetAnnotation("Relational:TableName", "PermissionOverrides");
+
       builder.HasKey(static e => new { e.PermissionSet, e.TenantId, e.PrincipalKind, e.PrincipalId, e.ScopeKey });
 
       builder.Property(static e => e.PermissionSet).IsRequired().HasMaxLength(128);

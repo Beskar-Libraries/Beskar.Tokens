@@ -17,9 +17,12 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
    where TDbContext : DbContext
 {
    private const int MaxGroupHierarchyDepth = 32;
+   private const int MaxDisplayNameLength = 256;
+   private const int MaxUpsertConflictRetries = 3;
 
    private readonly IDbContextFactory<TDbContext> _contextFactory;
    private readonly TimeProvider _timeProvider;
+   private readonly SemaphoreSlim _hierarchyGate = new(1, 1);
 
    /// <summary>Initializes a new <see cref="EfCorePermissionMembershipStore{TDbContext}"/>.</summary>
    public EfCorePermissionMembershipStore(
@@ -41,7 +44,8 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
       CancellationToken ct = default)
    {
       ValidateIdentifier(groupId, nameof(groupId));
-      ArgumentException.ThrowIfNullOrWhiteSpace(displayName);
+      var trimmedDisplayName = ValidateDisplayName(displayName);
+      var tenantKey = NormalizeTenant(tenantId);
 
       var normalizedParent = string.IsNullOrEmpty(parentGroupId) ? null : parentGroupId;
 
@@ -55,163 +59,202 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
          }
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
-      var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
+      await _hierarchyGate.WaitAsync(ct).ConfigureAwait(false);
 
-      await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-      var groupSet = db.Set<PermissionGroupEntity>();
-
-      if (normalizedParent is not null)
+      try
       {
-         var tenantGroups = await groupSet
-            .AsNoTracking()
-            .Where(g => g.TenantId == tenantKey)
-            .ToListAsync(ct)
-            .ConfigureAwait(false);
-
-         var parentLookup = new Dictionary<string, string?>(StringComparer.Ordinal);
-
-         for (var i = 0; i < tenantGroups.Count; i++)
+         for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
          {
-            if (string.Equals(tenantGroups[i].TenantId, tenantKey, StringComparison.Ordinal))
+            var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
+
+            await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            var groupSet = db.Set<PermissionGroupEntity>();
+
+            await ValidateHierarchyBoundsAsync(groupSet, tenantKey, groupId, normalizedParent, ct).ConfigureAwait(false);
+
+            var existingRows = await groupSet
+               .Where(g => g.TenantId == tenantKey && g.GroupId == groupId)
+               .ToListAsync(ct)
+               .ConfigureAwait(false);
+            var existing = FindMatchingGroup(existingRows, tenantKey, groupId);
+            var wasNew = existing is null;
+            var previousParent = existing?.ParentGroupId;
+            PermissionGroupEntity targetRow;
+
+            if (existing is null)
             {
-               parentLookup[tenantGroups[i].GroupId] = tenantGroups[i].ParentGroupId;
+               targetRow = new PermissionGroupEntity
+               {
+                  TenantId = tenantKey,
+                  GroupId = groupId,
+                  DisplayName = trimmedDisplayName,
+                  ScopeKey = scope.Value,
+                  ParentGroupId = normalizedParent,
+                  CreatedAtUtcTicks = nowTicks
+               };
+               groupSet.Add(targetRow);
             }
-         }
-
-         var cursor = normalizedParent;
-         var depth = 0;
-
-         while (cursor is not null && depth < MaxGroupHierarchyDepth)
-         {
-            if (string.Equals(cursor, groupId, StringComparison.Ordinal))
+            else
             {
+               existing.DisplayName = trimmedDisplayName;
+               existing.ScopeKey = scope.Value;
+               existing.ParentGroupId = normalizedParent;
+               targetRow = existing;
+            }
+
+            try
+            {
+               await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            }
+            catch (DbUpdateException) when (attempt < MaxUpsertConflictRetries - 1)
+            {
+               continue;
+            }
+
+            if (normalizedParent is not null
+               && await HasCycleFromParentAsync(tenantKey, groupId, normalizedParent, ct).ConfigureAwait(false))
+            {
+               try
+               {
+                  if (wasNew)
+                  {
+                     groupSet.Remove(targetRow);
+                  }
+                  else
+                  {
+                     targetRow.ParentGroupId = previousParent;
+                  }
+
+                  await db.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
+               }
+               catch
+               {
+                  // ignored
+               }
+
                throw new InvalidOperationException($"Circular group hierarchy detected involving '{groupId}'.");
             }
 
-            if (!parentLookup.TryGetValue(cursor, out var nextParent))
-            {
-               break;
-            }
-
-            cursor = nextParent;
-            depth++;
-         }
-
-         if (depth >= MaxGroupHierarchyDepth)
-         {
-            throw new InvalidOperationException($"Group hierarchy depth exceeds maximum of {MaxGroupHierarchyDepth}.");
+            return;
          }
       }
-
-      var existingRows = await groupSet
-         .Where(g => g.TenantId == tenantKey && g.GroupId == groupId)
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
-      var existing = FindMatchingGroup(existingRows, tenantKey, groupId);
-
-      if (existing is null)
+      finally
       {
-         groupSet.Add(new PermissionGroupEntity
-         {
-            TenantId = tenantKey,
-            GroupId = groupId,
-            DisplayName = displayName.Trim(),
-            ScopeKey = scope.Value,
-            ParentGroupId = normalizedParent,
-            CreatedAtUtcTicks = nowTicks
-         });
+         _hierarchyGate.Release();
       }
-      else
-      {
-         existing.DisplayName = displayName.Trim();
-         existing.ScopeKey = scope.Value;
-         existing.ParentGroupId = normalizedParent;
-      }
-
-      await db.SaveChangesAsync(ct).ConfigureAwait(false);
    }
 
    /// <inheritdoc />
    public async ValueTask<bool> DeleteGroupAsync(string groupId, string? tenantId = null, CancellationToken ct = default)
    {
+      var tenantKey = NormalizeTenant(tenantId);
+
       if (string.IsNullOrWhiteSpace(groupId))
       {
          return false;
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
-
-      await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-      var groupSet = db.Set<PermissionGroupEntity>();
-      var existingRows = await groupSet
-         .Where(g => g.TenantId == tenantKey && g.GroupId == groupId)
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
-      var existing = FindMatchingGroup(existingRows, tenantKey, groupId);
-
-      var children = await groupSet
-         .Where(g => g.TenantId == tenantKey && g.ParentGroupId == groupId)
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
-
-      for (var i = 0; i < children.Count; i++)
+      for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
       {
-         if (string.Equals(children[i].TenantId, tenantKey, StringComparison.Ordinal)
-            && string.Equals(children[i].ParentGroupId, groupId, StringComparison.Ordinal))
+         await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+         var groupSet = db.Set<PermissionGroupEntity>();
+         var existingRows = await groupSet
+            .Where(g => g.TenantId == tenantKey && g.GroupId == groupId)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+         var existing = FindMatchingGroup(existingRows, tenantKey, groupId);
+
+         var children = await groupSet
+            .Where(g => g.TenantId == tenantKey && g.ParentGroupId == groupId)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+         for (var i = 0; i < children.Count; i++)
          {
-            children[i].ParentGroupId = null;
+            if (string.Equals(children[i].TenantId, tenantKey, StringComparison.Ordinal)
+               && string.Equals(children[i].ParentGroupId, groupId, StringComparison.Ordinal))
+            {
+               children[i].ParentGroupId = null;
+            }
+         }
+
+         var members = await db.Set<PermissionGroupMemberEntity>()
+            .Where(m => m.TenantId == tenantKey && m.GroupId == groupId)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+         for (var i = 0; i < members.Count; i++)
+         {
+            if (string.Equals(members[i].TenantId, tenantKey, StringComparison.Ordinal)
+               && string.Equals(members[i].GroupId, groupId, StringComparison.Ordinal))
+            {
+               db.Set<PermissionGroupMemberEntity>().Remove(members[i]);
+            }
+         }
+
+         var assignments = await db.Set<PermissionRoleAssignmentEntity>()
+            .Where(a => a.TenantId == tenantKey
+               && a.PrincipalKind == (byte)PermissionPrincipalKind.Group
+               && a.PrincipalId == groupId)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+         for (var i = 0; i < assignments.Count; i++)
+         {
+            if (string.Equals(assignments[i].TenantId, tenantKey, StringComparison.Ordinal)
+               && string.Equals(assignments[i].PrincipalId, groupId, StringComparison.Ordinal))
+            {
+               db.Set<PermissionRoleAssignmentEntity>().Remove(assignments[i]);
+            }
+         }
+
+         if (db.Model.FindEntityType(typeof(PermissionOverrideEntity)) is not null)
+         {
+            var groupOverrides = await db.Set<PermissionOverrideEntity>()
+               .Where(o => o.TenantId == tenantKey
+                  && o.PrincipalKind == (byte)PermissionPrincipalKind.Group
+                  && o.PrincipalId == groupId)
+               .ToListAsync(ct)
+               .ConfigureAwait(false);
+
+            for (var i = 0; i < groupOverrides.Count; i++)
+            {
+               if (string.Equals(groupOverrides[i].TenantId, tenantKey, StringComparison.Ordinal)
+                  && string.Equals(groupOverrides[i].PrincipalId, groupId, StringComparison.Ordinal))
+               {
+                  db.Set<PermissionOverrideEntity>().Remove(groupOverrides[i]);
+               }
+            }
+         }
+
+         if (existing is not null)
+         {
+            groupSet.Remove(existing);
+         }
+
+         try
+         {
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            return existing is not null;
+         }
+         catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
+         {
+            continue;
          }
       }
 
-      var members = await db.Set<PermissionGroupMemberEntity>()
-         .Where(m => m.TenantId == tenantKey && m.GroupId == groupId)
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
-
-      for (var i = 0; i < members.Count; i++)
-      {
-         if (string.Equals(members[i].TenantId, tenantKey, StringComparison.Ordinal)
-            && string.Equals(members[i].GroupId, groupId, StringComparison.Ordinal))
-         {
-            db.Set<PermissionGroupMemberEntity>().Remove(members[i]);
-         }
-      }
-
-      var assignments = await db.Set<PermissionRoleAssignmentEntity>()
-         .Where(a => a.TenantId == tenantKey
-            && a.PrincipalKind == (byte)PermissionPrincipalKind.Group
-            && a.PrincipalId == groupId)
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
-
-      for (var i = 0; i < assignments.Count; i++)
-      {
-         if (string.Equals(assignments[i].TenantId, tenantKey, StringComparison.Ordinal)
-            && string.Equals(assignments[i].PrincipalId, groupId, StringComparison.Ordinal))
-         {
-            db.Set<PermissionRoleAssignmentEntity>().Remove(assignments[i]);
-         }
-      }
-
-      if (existing is not null)
-      {
-         groupSet.Remove(existing);
-      }
-
-      await db.SaveChangesAsync(ct).ConfigureAwait(false);
-      return existing is not null;
+      return false;
    }
 
    /// <inheritdoc />
    public async ValueTask<PermissionGroupInfo?> GetGroupAsync(string groupId, string? tenantId = null, CancellationToken ct = default)
    {
+      var tenantKey = NormalizeTenant(tenantId);
+
       if (string.IsNullOrWhiteSpace(groupId))
       {
          return null;
       }
-
-      var tenantKey = NormalizeTenant(tenantId);
 
       await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
       var rows = await db.Set<PermissionGroupEntity>()
@@ -284,6 +327,7 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
    {
       ValidateIdentifier(groupId, nameof(groupId));
       ValidateIdentifier(subjectId, nameof(subjectId));
+      var tenantKey = NormalizeTenant(tenantId);
 
       var now = _timeProvider.GetUtcNow();
 
@@ -292,35 +336,45 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
          throw new ArgumentOutOfRangeException(nameof(expiresAtUtc), "Membership expiry must be in the future.");
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
       long? expTicks = expiresAtUtc?.UtcTicks;
 
-      await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-      var set = db.Set<PermissionGroupMemberEntity>();
-      var existingRows = await set
-         .Where(m => m.TenantId == tenantKey && m.GroupId == groupId && m.SubjectId == subjectId)
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
-      var existing = FindMatchingMember(existingRows, tenantKey, groupId, subjectId);
-
-      if (existing is null)
+      for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
       {
-         set.Add(new PermissionGroupMemberEntity
+         await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+         var set = db.Set<PermissionGroupMemberEntity>();
+         var existingRows = await set
+            .Where(m => m.TenantId == tenantKey && m.GroupId == groupId && m.SubjectId == subjectId)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+         var existing = FindMatchingMember(existingRows, tenantKey, groupId, subjectId);
+
+         if (existing is null)
          {
-            TenantId = tenantKey,
-            GroupId = groupId,
-            SubjectId = subjectId,
-            AddedAtUtcTicks = now.UtcTicks,
-            ExpiresAtUtcTicks = expTicks
-         });
-      }
-      else
-      {
-         existing.AddedAtUtcTicks = now.UtcTicks;
-         existing.ExpiresAtUtcTicks = expTicks;
-      }
+            set.Add(new PermissionGroupMemberEntity
+            {
+               TenantId = tenantKey,
+               GroupId = groupId,
+               SubjectId = subjectId,
+               AddedAtUtcTicks = now.UtcTicks,
+               ExpiresAtUtcTicks = expTicks
+            });
+         }
+         else
+         {
+            existing.AddedAtUtcTicks = now.UtcTicks;
+            existing.ExpiresAtUtcTicks = expTicks;
+         }
 
-      await db.SaveChangesAsync(ct).ConfigureAwait(false);
+         try
+         {
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            return;
+         }
+         catch (DbUpdateException) when (attempt < MaxUpsertConflictRetries - 1)
+         {
+            continue;
+         }
+      }
    }
 
    /// <inheritdoc />
@@ -330,29 +384,42 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
       string? tenantId = null,
       CancellationToken ct = default)
    {
+      var tenantKey = NormalizeTenant(tenantId);
+
       if (string.IsNullOrWhiteSpace(groupId) || string.IsNullOrWhiteSpace(subjectId))
       {
          return false;
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
-
-      await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-      var set = db.Set<PermissionGroupMemberEntity>();
-      var existingRows = await set
-         .Where(m => m.TenantId == tenantKey && m.GroupId == groupId && m.SubjectId == subjectId)
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
-      var existing = FindMatchingMember(existingRows, tenantKey, groupId, subjectId);
-
-      if (existing is null)
+      for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
       {
-         return false;
+         await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+         var set = db.Set<PermissionGroupMemberEntity>();
+         var existingRows = await set
+            .Where(m => m.TenantId == tenantKey && m.GroupId == groupId && m.SubjectId == subjectId)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+         var existing = FindMatchingMember(existingRows, tenantKey, groupId, subjectId);
+
+         if (existing is null)
+         {
+            return false;
+         }
+
+         set.Remove(existing);
+
+         try
+         {
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            return true;
+         }
+         catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
+         {
+            continue;
+         }
       }
 
-      set.Remove(existing);
-      await db.SaveChangesAsync(ct).ConfigureAwait(false);
-      return true;
+      return false;
    }
 
    /// <inheritdoc />
@@ -361,12 +428,13 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
       string? tenantId = null,
       CancellationToken ct = default)
    {
+      var tenantKey = NormalizeTenant(tenantId);
+
       if (string.IsNullOrWhiteSpace(groupId))
       {
          return [];
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
       var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
 
       await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
@@ -437,12 +505,13 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
       ReadOnlyMemory<PermissionScope> scopeHierarchy = default,
       CancellationToken ct = default)
    {
+      var tenantKey = NormalizeTenant(tenantId);
+
       if (string.IsNullOrWhiteSpace(subjectId))
       {
          return ResolvedSubjectMemberships.Empty;
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
       var scopeSet = BuildEffectiveScopeSet(scopeHierarchy.Span);
       var scopeArray = scopeSet.ToArray();
       var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
@@ -461,19 +530,48 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
 
       if (directMemberships.Count > 0)
       {
-         var tenantGroups = await db.Set<PermissionGroupEntity>()
-            .AsNoTracking()
-            .Where(g => g.TenantId == tenantKey)
-            .ToListAsync(ct)
-            .ConfigureAwait(false);
+         var frontier = new HashSet<string>(StringComparer.Ordinal);
+
+         for (var i = 0; i < directMemberships.Count; i++)
+         {
+            var m = directMemberships[i];
+
+            if (string.Equals(m.TenantId, tenantKey, StringComparison.Ordinal)
+               && string.Equals(m.SubjectId, subjectId, StringComparison.Ordinal))
+            {
+               frontier.Add(m.GroupId);
+            }
+         }
 
          var groupMap = new Dictionary<string, PermissionGroupEntity>(StringComparer.Ordinal);
+         var groupSet = db.Set<PermissionGroupEntity>();
 
-         for (var i = 0; i < tenantGroups.Count; i++)
+         for (var hop = 0; hop <= MaxGroupHierarchyDepth && frontier.Count > 0; hop++)
          {
-            if (string.Equals(tenantGroups[i].TenantId, tenantKey, StringComparison.Ordinal))
+            var batch = frontier.ToArray();
+            frontier.Clear();
+
+            var loadedRows = await groupSet
+               .AsNoTracking()
+               .Where(g => g.TenantId == tenantKey && batch.Contains(g.GroupId))
+               .ToListAsync(ct)
+               .ConfigureAwait(false);
+
+            for (var i = 0; i < loadedRows.Count; i++)
             {
-               groupMap[tenantGroups[i].GroupId] = tenantGroups[i];
+               var row = loadedRows[i];
+
+               if (!string.Equals(row.TenantId, tenantKey, StringComparison.Ordinal))
+               {
+                  continue;
+               }
+
+               groupMap[row.GroupId] = row;
+
+               if (!string.IsNullOrEmpty(row.ParentGroupId) && !groupMap.ContainsKey(row.ParentGroupId))
+               {
+                  frontier.Add(row.ParentGroupId);
+               }
             }
          }
 
@@ -567,6 +665,151 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
          roles.Count == 0 ? [] : [.. roles]);
    }
 
+   private async ValueTask ValidateHierarchyBoundsAsync(
+      DbSet<PermissionGroupEntity> groupSet,
+      string tenantKey,
+      string groupId,
+      string? normalizedParent,
+      CancellationToken ct)
+   {
+      var upwardEdges = 0;
+
+      if (normalizedParent is not null)
+      {
+         upwardEdges = 1;
+         var cursor = normalizedParent;
+         var seenAncestors = new HashSet<string>(StringComparer.Ordinal) { groupId };
+
+         while (cursor is not null)
+         {
+            if (string.Equals(cursor, groupId, StringComparison.Ordinal))
+            {
+               throw new InvalidOperationException($"Circular group hierarchy detected involving '{groupId}'.");
+            }
+
+            if (!seenAncestors.Add(cursor))
+            {
+               break;
+            }
+
+            var parentRows = await groupSet
+               .AsNoTracking()
+               .Where(g => g.TenantId == tenantKey && g.GroupId == cursor)
+               .ToListAsync(ct)
+               .ConfigureAwait(false);
+            var parentRow = FindMatchingGroup(parentRows, tenantKey, cursor);
+
+            if (parentRow is null || string.IsNullOrEmpty(parentRow.ParentGroupId))
+            {
+               break;
+            }
+
+            cursor = parentRow.ParentGroupId;
+            upwardEdges++;
+
+            if (upwardEdges >= MaxGroupHierarchyDepth)
+            {
+               throw new InvalidOperationException($"Group hierarchy depth exceeds maximum of {MaxGroupHierarchyDepth}.");
+            }
+         }
+      }
+
+      var visitedDescendants = new HashSet<string>(StringComparer.Ordinal) { groupId };
+      var frontier = new List<string> { groupId };
+      var maxDescendantDepth = 0;
+
+      while (frontier.Count > 0)
+      {
+         var batch = frontier.ToArray();
+         var batchSet = new HashSet<string>(batch, StringComparer.Ordinal);
+         frontier.Clear();
+
+         var children = await groupSet
+            .AsNoTracking()
+            .Where(g => g.TenantId == tenantKey && g.ParentGroupId != null && batch.Contains(g.ParentGroupId))
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+         for (var i = 0; i < children.Count; i++)
+         {
+            var child = children[i];
+
+            if (!string.Equals(child.TenantId, tenantKey, StringComparison.Ordinal)
+               || child.ParentGroupId is null
+               || !batchSet.Contains(child.ParentGroupId))
+            {
+               continue;
+            }
+
+            if (normalizedParent is not null && string.Equals(child.GroupId, normalizedParent, StringComparison.Ordinal))
+            {
+               throw new InvalidOperationException($"Circular group hierarchy detected involving '{groupId}'.");
+            }
+
+            if (visitedDescendants.Add(child.GroupId))
+            {
+               frontier.Add(child.GroupId);
+            }
+         }
+
+         if (frontier.Count > 0)
+         {
+            maxDescendantDepth++;
+
+            if (upwardEdges + 1 + maxDescendantDepth > MaxGroupHierarchyDepth)
+            {
+               throw new InvalidOperationException($"Group hierarchy depth exceeds maximum of {MaxGroupHierarchyDepth}.");
+            }
+         }
+      }
+
+      if (upwardEdges + 1 + maxDescendantDepth > MaxGroupHierarchyDepth)
+      {
+         throw new InvalidOperationException($"Group hierarchy depth exceeds maximum of {MaxGroupHierarchyDepth}.");
+      }
+   }
+
+   private async ValueTask<bool> HasCycleFromParentAsync(
+      string tenantKey,
+      string groupId,
+      string startParentId,
+      CancellationToken ct)
+   {
+      await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+      var groupSet = db.Set<PermissionGroupEntity>();
+      var cursor = startParentId;
+      var visited = new HashSet<string>(StringComparer.Ordinal);
+
+      for (var step = 0; step <= MaxGroupHierarchyDepth && cursor is not null; step++)
+      {
+         if (string.Equals(cursor, groupId, StringComparison.Ordinal))
+         {
+            return true;
+         }
+
+         if (!visited.Add(cursor))
+         {
+            return false;
+         }
+
+         var rows = await groupSet
+            .AsNoTracking()
+            .Where(g => g.TenantId == tenantKey && g.GroupId == cursor)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+         var row = FindMatchingGroup(rows, tenantKey, cursor);
+
+         if (row is null || string.IsNullOrEmpty(row.ParentGroupId))
+         {
+            return false;
+         }
+
+         cursor = row.ParentGroupId;
+      }
+
+      return false;
+   }
+
    private async ValueTask AssignRoleCoreAsync(
       PermissionPrincipalKind kind,
       string principalId,
@@ -577,7 +820,8 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
       CancellationToken ct)
    {
       ValidateIdentifier(principalId, nameof(principalId));
-      ValidateIdentifier(roleName, nameof(roleName));
+      var (trimmedRole, normalizedRole) = ValidateRoleName(roleName);
+      var tenantKey = NormalizeTenant(tenantId);
 
       var now = _timeProvider.GetUtcNow();
 
@@ -586,47 +830,55 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
          throw new ArgumentOutOfRangeException(nameof(expiresAtUtc), "Role assignment expiry must be in the future.");
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
-      var trimmedRole = roleName.Trim();
-      var normalizedRole = trimmedRole.ToUpperInvariant();
       var scopeKey = scope.Value;
       var kindByte = (byte)kind;
       long? expTicks = expiresAtUtc?.UtcTicks;
 
-      await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-      var set = db.Set<PermissionRoleAssignmentEntity>();
-      var existingRows = await set
-         .Where(a => a.TenantId == tenantKey
-            && a.PrincipalKind == kindByte
-            && a.PrincipalId == principalId
-            && a.ScopeKey == scopeKey
-            && a.NormalizedRoleName == normalizedRole)
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
-      var existing = FindMatchingAssignment(existingRows, tenantKey, principalId, scopeKey, normalizedRole);
-
-      if (existing is null)
+      for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
       {
-         set.Add(new PermissionRoleAssignmentEntity
+         await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+         var set = db.Set<PermissionRoleAssignmentEntity>();
+         var existingRows = await set
+            .Where(a => a.TenantId == tenantKey
+               && a.PrincipalKind == kindByte
+               && a.PrincipalId == principalId
+               && a.ScopeKey == scopeKey
+               && a.NormalizedRoleName == normalizedRole)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+         var existing = FindMatchingAssignment(existingRows, tenantKey, principalId, scopeKey, normalizedRole);
+
+         if (existing is null)
          {
-            TenantId = tenantKey,
-            PrincipalKind = kindByte,
-            PrincipalId = principalId,
-            ScopeKey = scopeKey,
-            RoleName = trimmedRole,
-            NormalizedRoleName = normalizedRole,
-            AssignedAtUtcTicks = now.UtcTicks,
-            ExpiresAtUtcTicks = expTicks
-         });
-      }
-      else
-      {
-         existing.RoleName = trimmedRole;
-         existing.AssignedAtUtcTicks = now.UtcTicks;
-         existing.ExpiresAtUtcTicks = expTicks;
-      }
+            set.Add(new PermissionRoleAssignmentEntity
+            {
+               TenantId = tenantKey,
+               PrincipalKind = kindByte,
+               PrincipalId = principalId,
+               ScopeKey = scopeKey,
+               RoleName = trimmedRole,
+               NormalizedRoleName = normalizedRole,
+               AssignedAtUtcTicks = now.UtcTicks,
+               ExpiresAtUtcTicks = expTicks
+            });
+         }
+         else
+         {
+            existing.RoleName = trimmedRole;
+            existing.AssignedAtUtcTicks = now.UtcTicks;
+            existing.ExpiresAtUtcTicks = expTicks;
+         }
 
-      await db.SaveChangesAsync(ct).ConfigureAwait(false);
+         try
+         {
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            return;
+         }
+         catch (DbUpdateException) when (attempt < MaxUpsertConflictRetries - 1)
+         {
+            continue;
+         }
+      }
    }
 
    private async ValueTask<bool> RevokeRoleCoreAsync(
@@ -637,36 +889,50 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
       PermissionScope scope,
       CancellationToken ct)
    {
+      var tenantKey = NormalizeTenant(tenantId);
+
       if (string.IsNullOrWhiteSpace(principalId) || string.IsNullOrWhiteSpace(roleName))
       {
          return false;
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
       var normalizedRole = roleName.Trim().ToUpperInvariant();
       var scopeKey = scope.Value;
       var kindByte = (byte)kind;
 
-      await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-      var set = db.Set<PermissionRoleAssignmentEntity>();
-      var existingRows = await set
-         .Where(a => a.TenantId == tenantKey
-            && a.PrincipalKind == kindByte
-            && a.PrincipalId == principalId
-            && a.ScopeKey == scopeKey
-            && a.NormalizedRoleName == normalizedRole)
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
-      var existing = FindMatchingAssignment(existingRows, tenantKey, principalId, scopeKey, normalizedRole);
-
-      if (existing is null)
+      for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
       {
-         return false;
+         await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+         var set = db.Set<PermissionRoleAssignmentEntity>();
+         var existingRows = await set
+            .Where(a => a.TenantId == tenantKey
+               && a.PrincipalKind == kindByte
+               && a.PrincipalId == principalId
+               && a.ScopeKey == scopeKey
+               && a.NormalizedRoleName == normalizedRole)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+         var existing = FindMatchingAssignment(existingRows, tenantKey, principalId, scopeKey, normalizedRole);
+
+         if (existing is null)
+         {
+            return false;
+         }
+
+         set.Remove(existing);
+
+         try
+         {
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            return true;
+         }
+         catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
+         {
+            continue;
+         }
       }
 
-      set.Remove(existing);
-      await db.SaveChangesAsync(ct).ConfigureAwait(false);
-      return true;
+      return false;
    }
 
    private static PermissionGroupEntity? FindMatchingGroup(List<PermissionGroupEntity> rows, string tenantKey, string groupId)
@@ -744,7 +1010,51 @@ public sealed class EfCorePermissionMembershipStore<TDbContext> : IPermissionMem
    }
 
    private static string NormalizeTenant(string? tenantId)
-      => string.IsNullOrEmpty(tenantId) ? string.Empty : tenantId;
+   {
+      if (string.IsNullOrEmpty(tenantId))
+      {
+         return string.Empty;
+      }
+
+      ValidateIdentifier(tenantId, nameof(tenantId));
+      return tenantId;
+   }
+
+   private static string ValidateDisplayName(string displayName)
+   {
+      ArgumentException.ThrowIfNullOrWhiteSpace(displayName);
+      var trimmed = displayName.Trim();
+
+      if (trimmed.Length > MaxDisplayNameLength)
+      {
+         throw new ArgumentException($"Display name exceeds {MaxDisplayNameLength} characters.", nameof(displayName));
+      }
+
+      for (var i = 0; i < trimmed.Length; i++)
+      {
+         if (char.IsControl(trimmed[i]))
+         {
+            throw new ArgumentException("Display name cannot contain control characters.", nameof(displayName));
+         }
+      }
+
+      return trimmed;
+   }
+
+   private static (string TrimmedRole, string NormalizedRole) ValidateRoleName(string roleName)
+   {
+      ArgumentException.ThrowIfNullOrWhiteSpace(roleName);
+      var trimmed = roleName.Trim();
+      ValidateIdentifier(trimmed, nameof(roleName));
+      var normalized = trimmed.ToUpperInvariant();
+
+      if (normalized.Length > 128)
+      {
+         throw new ArgumentException("Normalized role name exceeds 128 characters.", nameof(roleName));
+      }
+
+      return (trimmed, normalized);
+   }
 
    private static void ValidateIdentifier(string value, string paramName)
    {

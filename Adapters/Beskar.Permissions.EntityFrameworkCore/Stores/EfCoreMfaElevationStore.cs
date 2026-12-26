@@ -15,6 +15,11 @@ namespace Beskar.Permissions.EntityFrameworkCore.Stores;
 public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
    where TDbContext : DbContext
 {
+   /// <summary>Default maximum number of expired rows deleted per batch in <see cref="PruneExpiredAsync(CancellationToken)"/>.</summary>
+   public const int DefaultPruneBatchSize = 1000;
+
+   private const int MaxUpsertConflictRetries = 3;
+
    private readonly IDbContextFactory<TDbContext> _contextFactory;
    private readonly TimeProvider _timeProvider;
 
@@ -45,20 +50,15 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
          throw new ArgumentOutOfRangeException(nameof(duration), "Elevation duration must be positive.");
       }
 
-      var normalizedSession = string.IsNullOrWhiteSpace(sessionId) ? string.Empty : sessionId;
+      var normalizedSession = string.Empty;
 
-      if (normalizedSession.Length > 0)
+      if (!string.IsNullOrEmpty(sessionId))
       {
-         ValidateIdentifier(normalizedSession, nameof(sessionId));
+         ValidateIdentifier(sessionId, nameof(sessionId));
+         normalizedSession = sessionId;
       }
 
       var tenantKey = NormalizeTenant(tenantId);
-
-      if (tenantKey.Length > 0)
-      {
-         ValidateIdentifier(tenantKey, nameof(tenantId));
-      }
-
       var resolvedMethod = string.IsNullOrWhiteSpace(method) ? "mfa" : method.Trim();
       ValidateMethod(resolvedMethod);
 
@@ -66,39 +66,50 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
       var expiresAt = duration > DateTimeOffset.MaxValue - now ? DateTimeOffset.MaxValue : now.Add(duration);
       var scopeKey = scope.Value;
 
-      await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-      var set = db.Set<MfaElevationEntity>();
-      var existingRows = await set
-         .Where(e => e.TenantId == tenantKey
-            && e.SubjectId == subjectId
-            && e.SessionId == normalizedSession
-            && e.ScopeKey == scopeKey)
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
-
-      var existing = FindMatching(existingRows, tenantKey, subjectId, normalizedSession, scopeKey);
-
-      if (existing is null)
+      for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
       {
-         set.Add(new MfaElevationEntity
+         await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+         var set = db.Set<MfaElevationEntity>();
+         var existingRows = await set
+            .Where(e => e.TenantId == tenantKey
+               && e.SubjectId == subjectId
+               && e.SessionId == normalizedSession
+               && e.ScopeKey == scopeKey)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+         var existing = FindMatching(existingRows, tenantKey, subjectId, normalizedSession, scopeKey);
+
+         if (existing is null)
          {
-            TenantId = tenantKey,
-            SubjectId = subjectId,
-            SessionId = normalizedSession,
-            ScopeKey = scopeKey,
-            Method = resolvedMethod,
-            VerifiedAtUtcTicks = now.UtcTicks,
-            ExpiresAtUtcTicks = expiresAt.UtcTicks
-         });
-      }
-      else
-      {
-         existing.Method = resolvedMethod;
-         existing.VerifiedAtUtcTicks = now.UtcTicks;
-         existing.ExpiresAtUtcTicks = expiresAt.UtcTicks;
-      }
+            set.Add(new MfaElevationEntity
+            {
+               TenantId = tenantKey,
+               SubjectId = subjectId,
+               SessionId = normalizedSession,
+               ScopeKey = scopeKey,
+               Method = resolvedMethod,
+               VerifiedAtUtcTicks = now.UtcTicks,
+               ExpiresAtUtcTicks = expiresAt.UtcTicks
+            });
+         }
+         else
+         {
+            existing.Method = resolvedMethod;
+            existing.VerifiedAtUtcTicks = now.UtcTicks;
+            existing.ExpiresAtUtcTicks = expiresAt.UtcTicks;
+         }
 
-      await db.SaveChangesAsync(ct).ConfigureAwait(false);
+         try
+         {
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            break;
+         }
+         catch (DbUpdateException) when (attempt < MaxUpsertConflictRetries - 1)
+         {
+            continue;
+         }
+      }
 
       return new MfaElevationGrant(
          subjectId,
@@ -118,13 +129,19 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
       ReadOnlyMemory<PermissionScope> scopeHierarchy = default,
       CancellationToken ct = default)
    {
+      if (!string.IsNullOrEmpty(sessionId) && string.IsNullOrWhiteSpace(sessionId))
+      {
+         throw new ArgumentException("Session identifier cannot be whitespace.", nameof(sessionId));
+      }
+
+      var tenantKey = NormalizeTenant(tenantId);
+
       if (string.IsNullOrWhiteSpace(subjectId))
       {
          return null;
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
-      var normalizedSession = string.IsNullOrWhiteSpace(sessionId) ? string.Empty : sessionId;
+      var normalizedSession = string.IsNullOrEmpty(sessionId) ? string.Empty : sessionId;
       var scopeSet = BuildEffectiveScopeSet(scopeHierarchy.Span);
       var scopeArray = scopeSet.ToArray();
       var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
@@ -187,84 +204,173 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
       PermissionScope? scope = null,
       CancellationToken ct = default)
    {
+      if (!string.IsNullOrEmpty(sessionId) && string.IsNullOrWhiteSpace(sessionId))
+      {
+         throw new ArgumentException("Session identifier cannot be whitespace.", nameof(sessionId));
+      }
+
+      var tenantKey = NormalizeTenant(tenantId);
+
       if (string.IsNullOrWhiteSpace(subjectId))
       {
          return false;
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
-      var filterSession = !string.IsNullOrWhiteSpace(sessionId);
+      var filterSession = !string.IsNullOrEmpty(sessionId);
       var targetSession = filterSession ? sessionId! : string.Empty;
 
-      await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-      var set = db.Set<MfaElevationEntity>();
-      var query = set.Where(e => e.TenantId == tenantKey && e.SubjectId == subjectId);
-
-      if (filterSession)
+      for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
       {
-         query = query.Where(e => e.SessionId == targetSession);
-      }
+         await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+         var set = db.Set<MfaElevationEntity>();
+         var query = set.Where(e => e.TenantId == tenantKey && e.SubjectId == subjectId);
 
-      if (scope.HasValue)
-      {
-         var scopeVal = scope.Value.Value;
-         query = query.Where(e => e.ScopeKey == scopeVal);
-      }
+         if (filterSession)
+         {
+            query = query.Where(e => e.SessionId == targetSession);
+         }
 
-      var rows = await query.ToListAsync(ct).ConfigureAwait(false);
-      var removed = false;
+         if (scope.HasValue)
+         {
+            var scopeVal = scope.Value.Value;
+            query = query.Where(e => e.ScopeKey == scopeVal);
+         }
 
-      for (var i = 0; i < rows.Count; i++)
-      {
-         var row = rows[i];
+         var rows = await query.ToListAsync(ct).ConfigureAwait(false);
+         var removed = false;
 
-         if (!string.Equals(row.TenantId, tenantKey, StringComparison.Ordinal)
-            || !string.Equals(row.SubjectId, subjectId, StringComparison.Ordinal))
+         for (var i = 0; i < rows.Count; i++)
+         {
+            var row = rows[i];
+
+            if (!string.Equals(row.TenantId, tenantKey, StringComparison.Ordinal)
+               || !string.Equals(row.SubjectId, subjectId, StringComparison.Ordinal))
+            {
+               continue;
+            }
+
+            if (filterSession && !string.Equals(row.SessionId, targetSession, StringComparison.Ordinal))
+            {
+               continue;
+            }
+
+            if (scope.HasValue && !string.Equals(row.ScopeKey, scope.Value.Value, StringComparison.Ordinal))
+            {
+               continue;
+            }
+
+            set.Remove(row);
+            removed = true;
+         }
+
+         if (!removed)
+         {
+            return false;
+         }
+
+         try
+         {
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            return true;
+         }
+         catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
          {
             continue;
          }
-
-         if (filterSession && !string.Equals(row.SessionId, targetSession, StringComparison.Ordinal))
+         catch (DbUpdateConcurrencyException)
          {
-            continue;
+            return false;
          }
-
-         if (scope.HasValue && !string.Equals(row.ScopeKey, scope.Value.Value, StringComparison.Ordinal))
-         {
-            continue;
-         }
-
-         set.Remove(row);
-         removed = true;
       }
 
-      if (removed)
-      {
-         await db.SaveChangesAsync(ct).ConfigureAwait(false);
-      }
-
-      return removed;
+      return false;
    }
 
-   /// <summary>Deletes all expired elevation rows from the backing database and returns the number of rows pruned.</summary>
-   public async ValueTask<int> PruneExpiredAsync(CancellationToken ct = default)
-   {
-      var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
-      await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-      var set = db.Set<MfaElevationEntity>();
-      var expired = await set
-         .Where(e => e.ExpiresAtUtcTicks <= nowTicks)
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
+   /// <summary>Deletes all expired elevation rows in bounded batches and returns the total number of rows pruned.</summary>
+   public ValueTask<int> PruneExpiredAsync(CancellationToken ct = default)
+      => PruneExpiredAsync(DefaultPruneBatchSize, ct);
 
-      if (expired.Count == 0)
+   /// <summary>Deletes all expired elevation rows in batches of at most <paramref name="batchSize"/> rows and returns the total number of rows pruned.</summary>
+   public async ValueTask<int> PruneExpiredAsync(int batchSize, CancellationToken ct = default)
+   {
+      ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
+
+      var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
+      var totalPruned = 0;
+
+      while (true)
       {
-         return 0;
+         ct.ThrowIfCancellationRequested();
+
+         await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+         var set = db.Set<MfaElevationEntity>();
+         var expired = await set
+            .Where(e => e.ExpiresAtUtcTicks <= nowTicks)
+            .OrderBy(e => e.ExpiresAtUtcTicks)
+            .Take(batchSize)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+         if (expired.Count == 0)
+         {
+            break;
+         }
+
+         set.RemoveRange(expired);
+
+         try
+         {
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            totalPruned += expired.Count;
+         }
+         catch (DbUpdateConcurrencyException)
+         {
+            totalPruned += await PruneRowsIndividuallyAsync(expired, ct).ConfigureAwait(false);
+         }
+
+         if (expired.Count < batchSize)
+         {
+            break;
+         }
       }
 
-      set.RemoveRange(expired);
-      await db.SaveChangesAsync(ct).ConfigureAwait(false);
-      return expired.Count;
+      return totalPruned;
+   }
+
+   private async ValueTask<int> PruneRowsIndividuallyAsync(List<MfaElevationEntity> candidates, CancellationToken ct)
+   {
+      var pruned = 0;
+
+      for (var i = 0; i < candidates.Count; i++)
+      {
+         ct.ThrowIfCancellationRequested();
+         var candidate = candidates[i];
+
+         await using var rowDb = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+         var rowSet = rowDb.Set<MfaElevationEntity>();
+         var current = await rowSet.FindAsync(
+            [candidate.TenantId, candidate.SubjectId, candidate.SessionId, candidate.ScopeKey],
+            ct).ConfigureAwait(false);
+
+         if (current is null)
+         {
+            continue;
+         }
+
+         rowSet.Remove(current);
+
+         try
+         {
+            await rowDb.SaveChangesAsync(ct).ConfigureAwait(false);
+            pruned++;
+         }
+         catch (DbUpdateConcurrencyException)
+         {
+            // ignored
+         }
+      }
+
+      return pruned;
    }
 
    private static MfaElevationEntity? FindMatching(
@@ -304,7 +410,15 @@ public sealed class EfCoreMfaElevationStore<TDbContext> : IMfaElevationStore
    }
 
    private static string NormalizeTenant(string? tenantId)
-      => string.IsNullOrEmpty(tenantId) ? string.Empty : tenantId;
+   {
+      if (string.IsNullOrEmpty(tenantId))
+      {
+         return string.Empty;
+      }
+
+      ValidateIdentifier(tenantId, nameof(tenantId));
+      return tenantId;
+   }
 
    private static void ValidateIdentifier(string value, string paramName)
    {

@@ -18,6 +18,9 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
    where TMask : struct, IPermissionMask<TMask>
    where TDbContext : DbContext
 {
+   private const int MaxReasonLength = 512;
+   private const int MaxUpsertConflictRetries = 3;
+
    private readonly IDbContextFactory<TDbContext> _contextFactory;
    private readonly string _permissionSet;
    private readonly TimeProvider _timeProvider;
@@ -30,8 +33,14 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
       TimeProvider? timeProvider = null)
    {
       ArgumentNullException.ThrowIfNull(contextFactory);
+
+      var resolvedPermissionSet = string.IsNullOrWhiteSpace(permissionSetName)
+         ? typeof(TMask).FullName ?? typeof(TMask).Name
+         : permissionSetName.Trim();
+      ValidateIdentifier(resolvedPermissionSet, nameof(permissionSetName));
+
       _contextFactory = contextFactory;
-      _permissionSet = string.IsNullOrWhiteSpace(permissionSetName) ? typeof(TMask).Name : permissionSetName.Trim();
+      _permissionSet = resolvedPermissionSet;
       _timeProvider = timeProvider ?? TimeProvider.System;
    }
 
@@ -89,12 +98,13 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
       ReadOnlyMemory<PermissionScope> scopeHierarchy = default,
       CancellationToken ct = default)
    {
+      var tenantKey = NormalizeTenant(tenantId);
+
       if (string.IsNullOrWhiteSpace(subjectId) && groupIds.IsEmpty)
       {
          return PermissionOverrideResolution<TMask>.Empty;
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
       var scopeSet = BuildEffectiveScopeSet(scopeHierarchy.Span);
       var scopeArray = scopeSet.ToArray();
       var groupSet = new HashSet<string>(StringComparer.Ordinal);
@@ -172,6 +182,8 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
       CancellationToken ct)
    {
       ValidateIdentifier(principalId, nameof(principalId));
+      var tenantKey = NormalizeTenant(tenantId);
+      ValidateReason(reason);
 
       var now = _timeProvider.GetUtcNow();
 
@@ -180,65 +192,87 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
          throw new ArgumentOutOfRangeException(nameof(expiresAtUtc), "Permission override expiry must be in the future.");
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
       var scopeKey = scope.Value;
       var kindByte = (byte)kind;
-
-      await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-      var set = db.Set<PermissionOverrideEntity>();
-      var existingRows = await set
-         .Where(o => o.PermissionSet == _permissionSet
-            && o.TenantId == tenantKey
-            && o.PrincipalKind == kindByte
-            && o.PrincipalId == principalId
-            && o.ScopeKey == scopeKey)
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
-      var existing = FindMatchingOverride(existingRows, _permissionSet, tenantKey, principalId, scopeKey);
-
-      if (additionalGrants.IsEmpty && explicitDenies.IsEmpty)
-      {
-         if (existing is not null)
-         {
-            set.Remove(existing);
-            await db.SaveChangesAsync(ct).ConfigureAwait(false);
-         }
-
-         Interlocked.Increment(ref _revision);
-         return;
-      }
-
-      var allowCompact = additionalGrants.ToCompactString();
-      var denyCompact = explicitDenies.ToCompactString();
+      var isClearing = additionalGrants.IsEmpty && explicitDenies.IsEmpty;
+      var allowCompact = isClearing ? string.Empty : additionalGrants.ToCompactString();
+      var denyCompact = isClearing ? string.Empty : explicitDenies.ToCompactString();
       long? expTicks = expiresAtUtc?.UtcTicks;
 
-      if (existing is null)
+      for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
       {
-         set.Add(new PermissionOverrideEntity
-         {
-            PermissionSet = _permissionSet,
-            TenantId = tenantKey,
-            PrincipalKind = kindByte,
-            PrincipalId = principalId,
-            ScopeKey = scopeKey,
-            AllowMaskCompact = allowCompact,
-            DenyMaskCompact = denyCompact,
-            Reason = reason,
-            UpdatedAtUtcTicks = now.UtcTicks,
-            ExpiresAtUtcTicks = expTicks
-         });
-      }
-      else
-      {
-         existing.AllowMaskCompact = allowCompact;
-         existing.DenyMaskCompact = denyCompact;
-         existing.Reason = reason;
-         existing.UpdatedAtUtcTicks = now.UtcTicks;
-         existing.ExpiresAtUtcTicks = expTicks;
-      }
+         await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+         var set = db.Set<PermissionOverrideEntity>();
+         var existingRows = await set
+            .Where(o => o.PermissionSet == _permissionSet
+               && o.TenantId == tenantKey
+               && o.PrincipalKind == kindByte
+               && o.PrincipalId == principalId
+               && o.ScopeKey == scopeKey)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+         var existing = FindMatchingOverride(existingRows, _permissionSet, tenantKey, principalId, scopeKey);
 
-      await db.SaveChangesAsync(ct).ConfigureAwait(false);
-      Interlocked.Increment(ref _revision);
+         if (isClearing)
+         {
+            if (existing is not null)
+            {
+               set.Remove(existing);
+
+               try
+               {
+                  await db.SaveChangesAsync(ct).ConfigureAwait(false);
+               }
+               catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
+               {
+                  continue;
+               }
+               catch (DbUpdateConcurrencyException)
+               {
+                  // ignored
+               }
+            }
+
+            Interlocked.Increment(ref _revision);
+            return;
+         }
+
+         if (existing is null)
+         {
+            set.Add(new PermissionOverrideEntity
+            {
+               PermissionSet = _permissionSet,
+               TenantId = tenantKey,
+               PrincipalKind = kindByte,
+               PrincipalId = principalId,
+               ScopeKey = scopeKey,
+               AllowMaskCompact = allowCompact,
+               DenyMaskCompact = denyCompact,
+               Reason = reason,
+               UpdatedAtUtcTicks = now.UtcTicks,
+               ExpiresAtUtcTicks = expTicks
+            });
+         }
+         else
+         {
+            existing.AllowMaskCompact = allowCompact;
+            existing.DenyMaskCompact = denyCompact;
+            existing.Reason = reason;
+            existing.UpdatedAtUtcTicks = now.UtcTicks;
+            existing.ExpiresAtUtcTicks = expTicks;
+         }
+
+         try
+         {
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            Interlocked.Increment(ref _revision);
+            return;
+         }
+         catch (DbUpdateException) when (attempt < MaxUpsertConflictRetries - 1)
+         {
+            continue;
+         }
+      }
    }
 
    private async ValueTask<bool> RemoveOverrideCoreAsync(
@@ -248,36 +282,54 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
       PermissionScope scope,
       CancellationToken ct)
    {
+      var tenantKey = NormalizeTenant(tenantId);
+
       if (string.IsNullOrWhiteSpace(principalId))
       {
          return false;
       }
 
-      var tenantKey = NormalizeTenant(tenantId);
       var scopeKey = scope.Value;
       var kindByte = (byte)kind;
 
-      await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-      var set = db.Set<PermissionOverrideEntity>();
-      var existingRows = await set
-         .Where(o => o.PermissionSet == _permissionSet
-            && o.TenantId == tenantKey
-            && o.PrincipalKind == kindByte
-            && o.PrincipalId == principalId
-            && o.ScopeKey == scopeKey)
-         .ToListAsync(ct)
-         .ConfigureAwait(false);
-      var existing = FindMatchingOverride(existingRows, _permissionSet, tenantKey, principalId, scopeKey);
-
-      if (existing is null)
+      for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
       {
-         return false;
+         await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+         var set = db.Set<PermissionOverrideEntity>();
+         var existingRows = await set
+            .Where(o => o.PermissionSet == _permissionSet
+               && o.TenantId == tenantKey
+               && o.PrincipalKind == kindByte
+               && o.PrincipalId == principalId
+               && o.ScopeKey == scopeKey)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+         var existing = FindMatchingOverride(existingRows, _permissionSet, tenantKey, principalId, scopeKey);
+
+         if (existing is null)
+         {
+            return false;
+         }
+
+         set.Remove(existing);
+
+         try
+         {
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            Interlocked.Increment(ref _revision);
+            return true;
+         }
+         catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
+         {
+            continue;
+         }
+         catch (DbUpdateConcurrencyException)
+         {
+            return false;
+         }
       }
 
-      set.Remove(existing);
-      await db.SaveChangesAsync(ct).ConfigureAwait(false);
-      Interlocked.Increment(ref _revision);
-      return true;
+      return false;
    }
 
    private static PermissionOverrideEntity? FindMatchingOverride(
@@ -328,7 +380,36 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
    }
 
    private static string NormalizeTenant(string? tenantId)
-      => string.IsNullOrEmpty(tenantId) ? string.Empty : tenantId;
+   {
+      if (string.IsNullOrEmpty(tenantId))
+      {
+         return string.Empty;
+      }
+
+      ValidateIdentifier(tenantId, nameof(tenantId));
+      return tenantId;
+   }
+
+   private static void ValidateReason(string? reason)
+   {
+      if (reason is null)
+      {
+         return;
+      }
+
+      if (reason.Length > MaxReasonLength)
+      {
+         throw new ArgumentException($"Override reason exceeds {MaxReasonLength} characters.", nameof(reason));
+      }
+
+      for (var i = 0; i < reason.Length; i++)
+      {
+         if (char.IsControl(reason[i]))
+         {
+            throw new ArgumentException("Override reason cannot contain control characters.", nameof(reason));
+         }
+      }
+   }
 
    private static void ValidateIdentifier(string value, string paramName)
    {

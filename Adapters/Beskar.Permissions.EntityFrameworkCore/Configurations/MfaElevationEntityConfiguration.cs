@@ -12,6 +12,8 @@ public sealed class MfaElevationEntityConfiguration : IEntityTypeConfiguration<M
    /// <inheritdoc />
    public void Configure(EntityTypeBuilder<MfaElevationEntity> builder)
    {
+      builder.Metadata.SetAnnotation("Relational:TableName", "MfaElevations");
+
       builder.HasKey(static e => new { e.TenantId, e.SubjectId, e.SessionId, e.ScopeKey });
 
       builder.Property(static e => e.TenantId).IsRequired().HasMaxLength(128);
@@ -24,5 +26,6 @@ public sealed class MfaElevationEntityConfiguration : IEntityTypeConfiguration<M
       builder.Property(static e => e.ExpiresAtUtcTicks).IsRequired();
 
       builder.HasIndex(static e => new { e.TenantId, e.SubjectId, e.ExpiresAtUtcTicks });
+      builder.HasIndex(static e => e.ExpiresAtUtcTicks);
    }
 }

@@ -114,6 +114,44 @@ public sealed class SecurityHardeningRegressionTests
          Consume = false
       });
       await Assert.That(expectBindingRes.Error.Code).IsEqualTo(TokenErrorCode.BindingMismatch);
+
+      var boundSigned = svc.Issue(new ActionTokenRequest
+      {
+         Purpose = ActionTokenPurpose.PasswordReset,
+         SubjectId = "u1",
+         EncryptPayload = false,
+         BindingContext = "session-123"
+      }).Success;
+
+      var missingBindingRes = svc.Validate(boundSigned.Token.AsSpan(), new ActionTokenVerificationRequest
+      {
+         ExpectedPurpose = ActionTokenPurpose.PasswordReset,
+         BindingContext = null,
+         Consume = false
+      });
+      var emptyBindingRes = svc.Validate(boundSigned.Token.AsSpan(), new ActionTokenVerificationRequest
+      {
+         ExpectedPurpose = ActionTokenPurpose.PasswordReset,
+         BindingContext = string.Empty,
+         Consume = false
+      });
+      var wrongBindingRes = svc.Validate(boundSigned.Token.AsSpan(), new ActionTokenVerificationRequest
+      {
+         ExpectedPurpose = ActionTokenPurpose.PasswordReset,
+         BindingContext = "session-other",
+         Consume = false
+      });
+      var matchingBindingRes = svc.Validate(boundSigned.Token.AsSpan(), new ActionTokenVerificationRequest
+      {
+         ExpectedPurpose = ActionTokenPurpose.PasswordReset,
+         BindingContext = "session-123",
+         Consume = false
+      });
+
+      await Assert.That(missingBindingRes.Error.Code).IsEqualTo(TokenErrorCode.BindingMismatch);
+      await Assert.That(emptyBindingRes.Error.Code).IsEqualTo(TokenErrorCode.BindingMismatch);
+      await Assert.That(wrongBindingRes.Error.Code).IsEqualTo(TokenErrorCode.BindingMismatch);
+      await Assert.That(matchingBindingRes.Failed).IsFalse();
    }
 
    [Test]
