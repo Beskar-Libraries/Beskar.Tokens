@@ -62,4 +62,4 @@ var prunedCount = await efMfaElevationStore.PruneExpiredAsync(ct);
 
 ## Collation & Timezone Safety
 
-Because SQL Server and SQLite default collations can compare strings case-insensitively while tenant, subject, session, and scope keys must remain case-sensitive, all EF Core stores perform post-query `StringComparison.Ordinal` verification. All expiration and creation timestamps are stored as UTC ticks (`long`) driven by injected `TimeProvider`.
+Every table uses a fixed-width 64-character lowercase ASCII SHA-256 ordinal primary key (`KeyHash`, `varchar(64)`) derived from its natural key columns via `PermissionEntityKeyHash`, keeping clustered primary keys well within SQL Server's 900-byte index limit and allowing case-variant tenant, subject, session, and scope keys to coexist cleanly under case-insensitive collations. All EF Core stores also perform post-query `StringComparison.Ordinal` verification. All expiration and creation timestamps are stored as UTC ticks (`long`) driven by injected `TimeProvider`.

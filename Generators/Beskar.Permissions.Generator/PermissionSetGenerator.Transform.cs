@@ -437,8 +437,7 @@ public sealed partial class PermissionSetGenerator
 
       Array.Sort(memberSpecs, static (a, b) => a.BitIndex.CompareTo(b.BitIndex));
 
-      var wildcardMap = BuildWildcards(memberSpecs, allMask);
-      var wildcardSpecs = BuildWildcardSpecs(wildcardMap, usedStructIdentifiers);
+      var wildcardBuckets = BuildWildcards(memberSpecs, allMask, normalizedPrefix);
 
       var roleSpecs = ResolveRoles(
          enumSymbol,
@@ -447,7 +446,7 @@ public sealed partial class PermissionSetGenerator
          closures,
          memberNameToIndex,
          scopeToMember,
-         wildcardMap,
+         wildcardBuckets,
          allMask,
          usedStructIdentifiers,
          diagnostics,
@@ -459,13 +458,15 @@ public sealed partial class PermissionSetGenerator
          return diagnostics.Build();
       }
 
+      var wildcardSpecs = BuildWildcardSpecs(wildcardBuckets, memberSpecs, usedStructIdentifiers);
+
       var ns = enumSymbol.ContainingNamespace.IsGlobalNamespace
          ? string.Empty
          : enumSymbol.ContainingNamespace.ToDisplayString();
 
       var enumGlobalTypeName = enumSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
       var hintFileName = BuildHintFileName(enumSymbol, maskTypeName);
-      var isExhaustiveByteEnum = enumSymbol.EnumUnderlyingType?.SpecialType == SpecialType.System_Byte
+      var isExhaustiveByteEnum = enumSymbol.EnumUnderlyingType?.SpecialType is SpecialType.System_Byte or SpecialType.System_SByte
          && memberSpecs.Length == 256;
 
       var spec = new PermissionSetSpec(
@@ -618,13 +619,14 @@ public sealed partial class PermissionSetGenerator
       return true;
    }
 
-   private static Dictionary<string, BitMask512Spec> BuildWildcards(
+   private static Dictionary<string, WildcardBucket> BuildWildcards(
       PermissionMemberSpec[] members,
-      BitMask512Spec allMask)
+      BitMask512Spec allMask,
+      string? normalizedPrefix)
    {
-      var map = new Dictionary<string, BitMask512Spec>(StringComparer.OrdinalIgnoreCase)
+      var map = new Dictionary<string, WildcardBucket>(StringComparer.OrdinalIgnoreCase)
       {
-         ["*"] = allMask
+         ["*"] = new WildcardBucket(allMask, "*")
       };
 
       for (var i = 0; i < members.Length; i++)
@@ -636,9 +638,25 @@ public sealed partial class PermissionSetGenerator
          while (colonIdx > 0)
          {
             var pattern = scope.Substring(0, colonIdx) + ":*";
-            map[pattern] = map.TryGetValue(pattern, out var existing)
-               ? existing.Union(bitMask)
-               : bitMask;
+
+            if (map.TryGetValue(pattern, out var existing))
+            {
+               existing.Mask = existing.Mask.Union(bitMask);
+               existing.Patterns.Add(pattern);
+            }
+            else
+            {
+               map[pattern] = new WildcardBucket(bitMask, pattern);
+            }
+
+            if (!string.IsNullOrEmpty(normalizedPrefix)
+               && pattern.Length > normalizedPrefix!.Length
+               && pattern[normalizedPrefix.Length] == ':'
+               && pattern.StartsWith(normalizedPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+               var prefixCased = normalizedPrefix + pattern.Substring(normalizedPrefix.Length);
+               map[pattern].Patterns.Add(prefixCased);
+            }
 
             colonIdx = scope.IndexOf(':', colonIdx + 1);
          }
@@ -648,29 +666,59 @@ public sealed partial class PermissionSetGenerator
    }
 
    private static PermissionWildcardSpec[] BuildWildcardSpecs(
-      Dictionary<string, BitMask512Spec> wildcardMap,
+      Dictionary<string, WildcardBucket> wildcardBuckets,
+      PermissionMemberSpec[] members,
       HashSet<string> usedStructIdentifiers)
    {
-      var sortedPairs = new List<KeyValuePair<string, BitMask512Spec>>(wildcardMap.Count);
+      var memberScopes = new HashSet<string>(StringComparer.Ordinal);
 
-      foreach (var pair in wildcardMap)
+      for (var i = 0; i < members.Length; i++)
       {
-         if (!string.Equals(pair.Key, "*", StringComparison.Ordinal))
-         {
-            sortedPairs.Add(pair);
-         }
+         memberScopes.Add(members[i].ScopeName);
       }
 
-      sortedPairs.Sort(static (a, b) => string.CompareOrdinal(a.Key, b.Key));
+      var sortedBuckets = new List<(string CanonicalPattern, string[] Patterns, BitMask512Spec Mask)>(wildcardBuckets.Count);
 
-      var list = new PermissionWildcardSpec[sortedPairs.Count];
-
-      for (var i = 0; i < sortedPairs.Count; i++)
+      foreach (var pair in wildcardBuckets)
       {
-         var pair = sortedPairs[i];
-         var basePropId = "Wildcard" + ToPascalIdentifier(pair.Key.Substring(0, pair.Key.Length - 2));
+         if (string.Equals(pair.Key, "*", StringComparison.Ordinal))
+         {
+            continue;
+         }
+
+         var patternsList = new List<string>(pair.Value.Patterns.Count);
+
+         foreach (var candidate in pair.Value.Patterns)
+         {
+            if (!string.Equals(candidate, "*", StringComparison.Ordinal) && !memberScopes.Contains(candidate))
+            {
+               patternsList.Add(candidate);
+            }
+         }
+
+         if (patternsList.Count == 0)
+         {
+            continue;
+         }
+
+         patternsList.Sort(StringComparer.Ordinal);
+         sortedBuckets.Add((patternsList[0], patternsList.ToArray(), pair.Value.Mask));
+      }
+
+      sortedBuckets.Sort(static (a, b) => string.CompareOrdinal(a.CanonicalPattern, b.CanonicalPattern));
+
+      var list = new PermissionWildcardSpec[sortedBuckets.Count];
+
+      for (var i = 0; i < sortedBuckets.Count; i++)
+      {
+         var entry = sortedBuckets[i];
+         var basePropId = "Wildcard" + ToPascalIdentifier(entry.CanonicalPattern.Substring(0, entry.CanonicalPattern.Length - 2));
          var propId = AllocateUniqueIdentifier(basePropId, usedStructIdentifiers);
-         list[i] = new PermissionWildcardSpec(pair.Key, propId, pair.Value);
+         list[i] = new PermissionWildcardSpec(
+            entry.CanonicalPattern,
+            new SequenceArray<string>(entry.Patterns),
+            propId,
+            entry.Mask);
       }
 
       return list;
@@ -683,7 +731,7 @@ public sealed partial class PermissionSetGenerator
       BitMask512Spec[] closures,
       Dictionary<string, int> memberNameToIndex,
       Dictionary<string, int> scopeToMember,
-      Dictionary<string, BitMask512Spec> wildcardMap,
+      Dictionary<string, WildcardBucket> wildcardBuckets,
       BitMask512Spec allMask,
       HashSet<string> usedStructIdentifiers,
       DiagnosticBuilder<PermissionSetSpec> diagnostics,
@@ -783,7 +831,7 @@ public sealed partial class PermissionSetGenerator
                closures,
                memberNameToIndex,
                scopeToMember,
-               wildcardMap,
+               wildcardBuckets,
                allMask,
                expandImplications: true,
                out var resolvedMask,
@@ -824,7 +872,7 @@ public sealed partial class PermissionSetGenerator
                closures,
                memberNameToIndex,
                scopeToMember,
-               wildcardMap,
+               wildcardBuckets,
                allMask,
                expandImplications: false,
                out var resolvedDeny,
@@ -1081,7 +1129,7 @@ public sealed partial class PermissionSetGenerator
       BitMask512Spec[] closures,
       Dictionary<string, int> memberNameToIndex,
       Dictionary<string, int> scopeToMember,
-      Dictionary<string, BitMask512Spec> wildcardMap,
+      Dictionary<string, WildcardBucket> wildcardBuckets,
       BitMask512Spec allMask,
       bool expandImplications,
       out BitMask512Spec mask,
@@ -1109,8 +1157,11 @@ public sealed partial class PermissionSetGenerator
          return true;
       }
 
-      if (wildcardMap.TryGetValue(token, out var wcMask))
+      if (wildcardBuckets.TryGetValue(token, out var wcBucket))
       {
+         wcBucket.Patterns.Add(token);
+         var wcMask = wcBucket.Mask;
+
          if (!expandImplications)
          {
             mask = wcMask;
@@ -1133,6 +1184,19 @@ public sealed partial class PermissionSetGenerator
 
       mask = BitMask512Spec.Empty;
       return false;
+   }
+
+   private sealed class WildcardBucket
+   {
+      public BitMask512Spec Mask { get; set; }
+
+      public HashSet<string> Patterns { get; }
+
+      public WildcardBucket(BitMask512Spec mask, string initialPattern)
+      {
+         Mask = mask;
+         Patterns = new HashSet<string>(StringComparer.Ordinal) { initialPattern };
+      }
    }
 
    private static bool TryResolveSingleMemberIndex(
@@ -1226,10 +1290,66 @@ public sealed partial class PermissionSetGenerator
    private static bool IsValidMaskTypeName(string typeName)
       => SyntaxFacts.IsValidIdentifier(typeName)
          && SyntaxFacts.GetKeywordKind(typeName) == SyntaxKind.None
-         && !IsContextualTypeKeyword(typeName);
+         && !IsContextualTypeKeyword(typeName)
+         && !IsReservedMaskStructMemberName(typeName);
 
    private static bool IsContextualTypeKeyword(string identifier)
       => identifier is "file" or "var" or "nint" or "nuint" or "scoped" or "dynamic" or "notnull" or "unmanaged";
+
+   private static bool IsReservedMaskStructMemberName(string identifier)
+      => identifier is "_mask"
+         or "Empty"
+         or "All"
+         or "BitCapacity"
+         or "IsEmpty"
+         or "Count"
+         or "LowMask"
+         or "HighMask"
+         or "ToFlags256Pair"
+         or "FromFlags256Pair"
+         or "ToFlags256"
+         or "FromFlags256"
+         or "ToFlags128"
+         or "FromFlags128"
+         or "ToUnderlyingMask"
+         or "FromUnderlyingMask"
+         or "From"
+         or "Has"
+         or "With"
+         or "Without"
+         or "HasBit"
+         or "WithBit"
+         or "WithoutBit"
+         or "HasAll"
+         or "HasAny"
+         or "HasNone"
+         or "Union"
+         or "Intersect"
+         or "Except"
+         or "SymmetricExcept"
+         or "ExpandImplications"
+         or "TryParseScope"
+         or "TryParseScopes"
+         or "TryGetRole"
+         or "TryGetRoleDenies"
+         or "TryFormatScopes"
+         or "ToScopeString"
+         or "AppendScopeSegment"
+         or "TryGetBitIndex"
+         or "GetScopeName"
+         or "TryFormatCompact"
+         or "ToCompactString"
+         or "TryParseCompact"
+         or "TryFormat"
+         or "ToString"
+         or "Parse"
+         or "TryParse"
+         or "Equals"
+         or "GetHashCode"
+         or "GetType"
+         or "Finalize"
+         or "MemberwiseClone"
+         or "ReferenceEquals";
 
    private static bool HasTypeNameCollision(
       INamedTypeSymbol enumSymbol,
