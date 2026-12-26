@@ -6,6 +6,7 @@ using Beskar.Tokens.Contracts.Enums;
 using Beskar.Tokens.Contracts.Models;
 using Beskar.Tokens.Jwt;
 using Beskar.Tokens.Paseto;
+using Beskar.Tokens.Passwords;
 using Beskar.Tokens.Stores;
 using Beskar.Tokens.Tests.Fixtures;
 using TUnit.Assertions;
@@ -375,5 +376,180 @@ public sealed class KeyLifecycleAndCryptoHardeningTests
       {
          await Assert.That(results[i]).IsTrue();
       }
+   }
+
+   [Test]
+   public async Task CrossAlgorithmPemLabelsAreRejectedAndCannotOverwriteActivePrivateSigningKeys()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+      using var provider = new InMemoryAsymmetricTokenKeyProvider(clock);
+      provider.GenerateKey("ec-live", AsymmetricKeyAlgorithm.EcdsaP256, makeActive: true);
+      provider.GenerateKey("rsa-live", AsymmetricKeyAlgorithm.Rsa2048, makeActive: true);
+
+      using var otherEc = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+      var otherEcPubPem = otherEc.ExportSubjectPublicKeyInfoPem();
+      var otherEcPrivPem = otherEc.ExportECPrivateKeyPem();
+
+      using var otherRsa = RSA.Create(2048);
+      var otherRsaPubPem = otherRsa.ExportSubjectPublicKeyInfoPem();
+      var dummyRsaPrivPem = PemEncoding.WriteString("RSA PRIVATE KEY", [1, 2, 3, 4]);
+      var dummyRsaPubPem = PemEncoding.WriteString("RSA PUBLIC KEY", [1, 2, 3, 4]);
+      var dummyEcPrivPem = PemEncoding.WriteString("EC PRIVATE KEY", [1, 2, 3, 4]);
+
+      var spoofedEcPubWithRsaPriv = dummyRsaPrivPem + "\n" + otherEcPubPem;
+      await Assert.That(() => provider.ImportEcdsaPem("ec-live", spoofedEcPubWithRsaPriv.AsSpan(), makeActive: true))
+         .Throws<ArgumentException>();
+
+      var spoofedEcPrivWithRsaPub = dummyRsaPubPem + "\n" + otherEcPrivPem;
+      await Assert.That(() => provider.ImportEcdsaPem("ec-downgrade", spoofedEcPrivWithRsaPub.AsSpan(), makeActive: true))
+         .Throws<ArgumentException>();
+
+      var spoofedRsaPubWithEcPriv = dummyEcPrivPem + "\n" + otherRsaPubPem;
+      await Assert.That(() => provider.ImportRsaPem("rsa-live", spoofedRsaPubWithEcPriv.AsSpan(), makeActive: true))
+         .Throws<ArgumentException>();
+
+      var conflictingEcPem = otherEcPrivPem + "\n" + otherEcPubPem;
+      await Assert.That(() => provider.ImportEcdsaPem("ec-conflict", conflictingEcPem.AsSpan(), makeActive: true))
+         .Throws<ArgumentException>();
+
+      var jwt = new JwtTokenService(asymmetricKeyProvider: provider, timeProvider: clock);
+      var stillSignsEc = jwt.Issue(new JwtIssueRequest
+      {
+         Algorithm = JwtAlgorithm.ES256,
+         Subject = "user-1",
+         Lifetime = TimeSpan.FromMinutes(5)
+      });
+      await Assert.That(stillSignsEc.Failed).IsFalse();
+
+      var stillSignsRsa = jwt.Issue(new JwtIssueRequest
+      {
+         Algorithm = JwtAlgorithm.RS256,
+         Subject = "user-1",
+         Lifetime = TimeSpan.FromMinutes(5)
+      });
+      await Assert.That(stillSignsRsa.Failed).IsFalse();
+
+      if (MLDsa.IsSupported)
+      {
+         using var mldsa = MLDsa.GenerateKey(MLDsaAlgorithm.MLDsa44);
+         var mldsaPubPem = mldsa.ExportSubjectPublicKeyInfoPem();
+         var spoofedMldsaPem = dummyRsaPrivPem + "\n" + mldsaPubPem;
+         await Assert.That(() => provider.ImportMLDsaPem("mldsa-spoof", spoofedMldsaPem.AsSpan(), makeActive: true))
+            .Throws<ArgumentException>();
+      }
+   }
+
+   [Test]
+   public async Task UnpinnedAsymmetricIssuanceRetriesWhenSelectedKeyIsRevokedOrExpiredMidRotation()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+      using var inner = new InMemoryAsymmetricTokenKeyProvider(clock);
+      inner.GenerateKey("ed-v1", AsymmetricKeyAlgorithm.Ed25519, makeActive: true);
+      inner.GenerateKey("p384-v1", AsymmetricKeyAlgorithm.EcdsaP384, makeActive: true, lifetime: TimeSpan.FromMinutes(1));
+
+      var wrapper = new RotatingAsymmetricKeyProvider(inner);
+      var jwt = new JwtTokenService(asymmetricKeyProvider: wrapper, timeProvider: clock);
+      var paseto = new PasetoTokenService(asymmetricKeyProvider: wrapper, timeProvider: clock);
+
+      var rotatedJwt = false;
+      wrapper.OnBeforeSign = kid =>
+      {
+         if (!rotatedJwt && kid == "ed-v1")
+         {
+            rotatedJwt = true;
+            inner.GenerateKey("ed-v2", AsymmetricKeyAlgorithm.Ed25519, makeActive: true);
+            inner.RevokeKey("ed-v1");
+         }
+      };
+
+      var jwtRes = jwt.Issue(new JwtIssueRequest
+      {
+         Algorithm = JwtAlgorithm.EdDSA,
+         Subject = "user-rot",
+         Lifetime = TimeSpan.FromMinutes(5)
+      });
+      await Assert.That(jwtRes.Failed).IsFalse();
+
+      var jwtVal = jwt.Validate(jwtRes.Success.AsSpan(), new JwtValidationOptions
+      {
+         AllowedAlgorithms = [JwtAlgorithm.EdDSA]
+      });
+      await Assert.That(jwtVal.Failed).IsFalse();
+      await Assert.That(jwtVal.Success!.VerifiedKeyId).IsEqualTo("ed-v2");
+
+      var rotatedV4 = false;
+      wrapper.OnBeforeSign = kid =>
+      {
+         if (!rotatedV4 && kid == "ed-v2")
+         {
+            rotatedV4 = true;
+            inner.GenerateKey("ed-v3", AsymmetricKeyAlgorithm.Ed25519, makeActive: true);
+            inner.RevokeKey("ed-v2");
+         }
+      };
+
+      var v4Res = paseto.Issue(new PasetoIssueRequest
+      {
+         Version = PasetoVersion.V4,
+         Purpose = PasetoPurpose.Public,
+         Subject = "user-rot",
+         Lifetime = TimeSpan.FromMinutes(5)
+      });
+      await Assert.That(v4Res.Failed).IsFalse();
+      var v4Val = paseto.Validate(v4Res.Success.AsSpan());
+      await Assert.That(v4Val.Failed).IsFalse();
+      await Assert.That(v4Val.Success!.VerifiedKeyId).IsEqualTo("ed-v3");
+
+      var expiredV3 = false;
+      wrapper.OnBeforeSign = kid =>
+      {
+         if (!expiredV3 && kid == "p384-v1")
+         {
+            expiredV3 = true;
+            clock.Advance(TimeSpan.FromMinutes(2));
+            inner.GenerateKey("p384-v2", AsymmetricKeyAlgorithm.EcdsaP384, makeActive: true);
+         }
+      };
+
+      var v3Res = paseto.Issue(new PasetoIssueRequest
+      {
+         Version = PasetoVersion.V3,
+         Purpose = PasetoPurpose.Public,
+         Subject = "user-rot",
+         Lifetime = TimeSpan.FromMinutes(5)
+      });
+      await Assert.That(v3Res.Failed).IsFalse();
+      var v3Val = paseto.Validate(v3Res.Success.AsSpan());
+      await Assert.That(v3Val.Failed).IsFalse();
+      await Assert.That(v3Val.Success!.VerifiedKeyId).IsEqualTo("p384-v2");
+   }
+
+   [Test]
+   public async Task SymmetricAndPepperProvidersHonorMakeActiveFalseWhenNoActiveKeyExists()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+      using var sym = InMemorySymmetricTokenKeyProvider.CreateRandom(32, "sym", clock);
+      sym.RevokeKey("sym-v1");
+      sym.AddOrRotateKey("legacy-verify-only", RandomNumberGenerator.GetBytes(32), makeActive: false);
+
+      var exportActiveSym = sym.TryExportActiveKey(new byte[32], out _, out _);
+      await Assert.That(exportActiveSym.Failed).IsTrue();
+      await Assert.That(exportActiveSym.Error.Code).IsEqualTo(TokenErrorCode.KeyNotFound);
+
+      var exportLegacySym = sym.TryExportKey("legacy-verify-only".AsSpan(), new byte[32], out var symWritten);
+      await Assert.That(exportLegacySym.Failed).IsFalse();
+      await Assert.That(symWritten).IsEqualTo(32);
+
+      using var pepper = InMemoryPasswordPepperProvider.CreateRandom(32, "pep_v1");
+      pepper.RevokeKey("pep_v1");
+      pepper.AddKey("pep_legacy", RandomNumberGenerator.GetBytes(32), makeActive: false);
+
+      var exportActivePep = pepper.TryExportActivePepper(new byte[32], out _, out _);
+      await Assert.That(exportActivePep.Failed).IsTrue();
+      await Assert.That(exportActivePep.Error.Code).IsEqualTo(TokenErrorCode.KeyNotFound);
+
+      var exportLegacyPep = pepper.TryExportPepper("pep_legacy".AsSpan(), new byte[32], out var pepWritten);
+      await Assert.That(exportLegacyPep.Failed).IsFalse();
+      await Assert.That(pepWritten).IsEqualTo(32);
    }
 }

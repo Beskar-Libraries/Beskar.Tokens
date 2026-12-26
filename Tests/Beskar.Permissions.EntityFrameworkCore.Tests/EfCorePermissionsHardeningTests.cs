@@ -483,6 +483,352 @@ public sealed class EfCorePermissionsHardeningTests
       await Assert.That(resolved.RoleNames.Contains("Owner")).IsTrue();
    }
 
+   [Test]
+   public async Task RevokeElevationRevokesActiveSessionEvenWhenSiblingRowsConcurrentlyDeleted()
+   {
+      var start = new DateTimeOffset(2026, 9, 1, 10, 0, 0, TimeSpan.Zero);
+      var clock = new EfTestClock(start);
+      var connectionString = $"DataSource=beskar_revoke_race_{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
+      await using var anchor = new SqliteConnection(connectionString);
+      await anchor.OpenAsync();
+
+      var plainOptions = new DbContextOptionsBuilder<BeskarPermissionsDbContext>()
+         .UseSqlite(connectionString)
+         .Options;
+
+      await using (var setupDb = new BeskarPermissionsDbContext(plainOptions))
+      {
+         await setupDb.Database.EnsureCreatedAsync();
+      }
+
+      var plainFactory = new DelegateDbContextFactory(plainOptions);
+      var plainStore = new EfCoreMfaElevationStore<BeskarPermissionsDbContext>(plainFactory, clock);
+
+      await plainStore.GrantElevationAsync("user:alice", TimeSpan.FromMinutes(30), "acme", "sess:active");
+      await plainStore.GrantElevationAsync("user:alice", TimeSpan.FromMinutes(1), "acme", "sess:exp1");
+      await plainStore.GrantElevationAsync("user:alice", TimeSpan.FromMinutes(1), "acme", "sess:exp2");
+      await plainStore.GrantElevationAsync("user:alice", TimeSpan.FromMinutes(1), "acme", "sess:exp3");
+
+      clock.Advance(TimeSpan.FromMinutes(5));
+
+      var selectCount = 0;
+      var interceptor = new SqlCommandGateInterceptor(
+         static sql => sql.Contains("MfaElevations", StringComparison.OrdinalIgnoreCase)
+            && sql.Contains("SELECT", StringComparison.OrdinalIgnoreCase),
+         async _ =>
+         {
+            var idx = Interlocked.Increment(ref selectCount);
+
+            if (idx <= 3)
+            {
+               await plainStore.RevokeElevationAsync(
+                  "user:alice",
+                  "acme",
+                  string.Create(CultureInfo.InvariantCulture, $"sess:exp{idx}"));
+            }
+         },
+         maxMatches: 3,
+         beforeExecution: false);
+
+      var interceptedOptions = new DbContextOptionsBuilder<BeskarPermissionsDbContext>()
+         .UseSqlite(connectionString)
+         .AddInterceptors(interceptor)
+         .Options;
+
+      var interceptedStore = new EfCoreMfaElevationStore<BeskarPermissionsDbContext>(
+         new DelegateDbContextFactory(interceptedOptions),
+         clock);
+
+      var revoked = await interceptedStore.RevokeElevationAsync("user:alice", "acme");
+      var remainingActive = await plainStore.GetActiveElevationAsync("user:alice", "acme", "sess:active");
+
+      await Assert.That(revoked).IsTrue();
+      await Assert.That(remainingActive).IsNull();
+   }
+
+   [Test]
+   public async Task PruneExpiredDoesNotDeleteElevationConcurrentlyRefreshedToActive()
+   {
+      var start = new DateTimeOffset(2026, 9, 1, 10, 0, 0, TimeSpan.Zero);
+      var clock = new EfTestClock(start);
+      var connectionString = $"DataSource=beskar_prune_refresh_{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
+      await using var anchor = new SqliteConnection(connectionString);
+      await anchor.OpenAsync();
+
+      var plainOptions = new DbContextOptionsBuilder<BeskarPermissionsDbContext>()
+         .UseSqlite(connectionString)
+         .Options;
+
+      await using (var setupDb = new BeskarPermissionsDbContext(plainOptions))
+      {
+         await setupDb.Database.EnsureCreatedAsync();
+      }
+
+      var plainFactory = new DelegateDbContextFactory(plainOptions);
+      var plainStore = new EfCoreMfaElevationStore<BeskarPermissionsDbContext>(plainFactory, clock);
+
+      await plainStore.GrantElevationAsync("user:alice", TimeSpan.FromMinutes(5), "acme", "sess:refreshed");
+      await plainStore.GrantElevationAsync("user:alice", TimeSpan.FromMinutes(5), "acme", "sess:other");
+
+      clock.Advance(TimeSpan.FromMinutes(10));
+
+      var interceptor = new SqlCommandGateInterceptor(
+         static sql => sql.Contains("MfaElevations", StringComparison.OrdinalIgnoreCase)
+            && sql.Contains("SELECT", StringComparison.OrdinalIgnoreCase),
+         async _ =>
+         {
+            await plainStore.GrantElevationAsync("user:alice", TimeSpan.FromMinutes(30), "acme", "sess:refreshed");
+            await plainStore.RevokeElevationAsync("user:alice", "acme", "sess:other");
+         },
+         maxMatches: 1,
+         beforeExecution: false);
+
+      var interceptedOptions = new DbContextOptionsBuilder<BeskarPermissionsDbContext>()
+         .UseSqlite(connectionString)
+         .AddInterceptors(interceptor)
+         .Options;
+
+      var interceptedStore = new EfCoreMfaElevationStore<BeskarPermissionsDbContext>(
+         new DelegateDbContextFactory(interceptedOptions),
+         clock);
+
+      _ = await interceptedStore.PruneExpiredAsync(batchSize: 10);
+      var activeAfterPrune = await plainStore.GetActiveElevationAsync("user:alice", "acme", "sess:refreshed");
+
+      await Assert.That(activeAfterPrune).IsNotNull();
+   }
+
+   [Test]
+   public async Task UpsertGroupCycleRollbackRestoresDisplayNameAndScopeAndCompletesDespiteCallerCancellation()
+   {
+      var clock = new EfTestClock(new DateTimeOffset(2026, 9, 1, 10, 0, 0, TimeSpan.Zero));
+      var connectionString = $"DataSource=beskar_cycle_rollback_{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
+      await using var anchor = new SqliteConnection(connectionString);
+      await anchor.OpenAsync();
+
+      var plainOptions = new DbContextOptionsBuilder<BeskarPermissionsDbContext>()
+         .UseSqlite(connectionString)
+         .Options;
+
+      await using (var setupDb = new BeskarPermissionsDbContext(plainOptions))
+      {
+         await setupDb.Database.EnsureCreatedAsync();
+      }
+
+      var plainFactory = new DelegateDbContextFactory(plainOptions);
+      using var plainStore = new EfCorePermissionMembershipStore<BeskarPermissionsDbContext>(plainFactory, clock);
+
+      var alphaScope = PermissionScope.Project("alpha");
+      await plainStore.UpsertGroupAsync("group:a", "Scoped A", "acme", alphaScope);
+      await plainStore.UpsertGroupAsync("group:b", "Group B", "acme", PermissionScope.Global);
+
+      using var cts = new CancellationTokenSource();
+
+      var interceptor = new SqlCommandGateInterceptor(
+         static sql => sql.Contains("PermissionGroups", StringComparison.OrdinalIgnoreCase)
+            && sql.Contains("UPDATE", StringComparison.OrdinalIgnoreCase),
+         async _ =>
+         {
+            await using var rawDb = new BeskarPermissionsDbContext(plainOptions);
+            var groupB = await rawDb.PermissionGroups.FirstAsync(g => g.TenantId == "acme" && g.GroupId == "group:b");
+            groupB.ParentGroupId = "group:a";
+            await rawDb.SaveChangesAsync();
+            cts.Cancel();
+         },
+         maxMatches: 1,
+         beforeExecution: false);
+
+      var interceptedOptions = new DbContextOptionsBuilder<BeskarPermissionsDbContext>()
+         .UseSqlite(connectionString)
+         .AddInterceptors(interceptor)
+         .Options;
+
+      using var interceptedStore = new EfCorePermissionMembershipStore<BeskarPermissionsDbContext>(
+         new DelegateDbContextFactory(interceptedOptions),
+         clock);
+
+      var threwCycle = false;
+
+      try
+      {
+         await interceptedStore.UpsertGroupAsync("group:a", "Hijacked Global", "acme", PermissionScope.Global, parentGroupId: "group:b", ct: cts.Token);
+      }
+      catch (InvalidOperationException)
+      {
+         threwCycle = true;
+      }
+
+      await Assert.That(threwCycle).IsTrue();
+
+      var afterGroupA = await plainStore.GetGroupAsync("group:a", "acme");
+      await Assert.That(afterGroupA).IsNotNull();
+      await Assert.That(afterGroupA!.ParentGroupId).IsNull();
+      await Assert.That(afterGroupA.DisplayName).IsEqualTo("Scoped A");
+      await Assert.That(afterGroupA.Scope).IsEqualTo(alphaScope);
+   }
+
+   [Test]
+   public async Task DisposingRoleAndMembershipStoresDuringInFlightOperationsCompletesCleanlyAndUnblocksWaiters()
+   {
+      var clock = new EfTestClock(new DateTimeOffset(2026, 9, 1, 10, 0, 0, TimeSpan.Zero));
+      var connectionString = $"DataSource=beskar_dispose_race_{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
+      await using var anchor = new SqliteConnection(connectionString);
+      await anchor.OpenAsync();
+
+      var plainOptions = new DbContextOptionsBuilder<BeskarPermissionsDbContext>()
+         .UseSqlite(connectionString)
+         .Options;
+
+      await using (var setupDb = new BeskarPermissionsDbContext(plainOptions))
+      {
+         await setupDb.Database.EnsureCreatedAsync();
+      }
+
+      var roleEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+      var roleRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+      var roleInterceptor = new SqlCommandGateInterceptor(
+         static sql => sql.Contains("PermissionRoles", StringComparison.OrdinalIgnoreCase)
+            && sql.Contains("SELECT", StringComparison.OrdinalIgnoreCase),
+         async _ =>
+         {
+            roleEntered.TrySetResult();
+            await roleRelease.Task.ConfigureAwait(false);
+         },
+         maxMatches: 1,
+         beforeExecution: false);
+
+      var roleOptions = new DbContextOptionsBuilder<BeskarPermissionsDbContext>()
+         .UseSqlite(connectionString)
+         .AddInterceptors(roleInterceptor)
+         .Options;
+
+      var roleStore = new EfCoreRolePermissionStore<EfProjectPermissionMask, BeskarPermissionsDbContext>(
+         new DelegateDbContextFactory(roleOptions),
+         EfProjectPermissionCatalog.Instance,
+         "Project",
+         clock);
+
+      var inFlightRefresh = roleStore.RefreshAsync().AsTask();
+      await roleEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+      var queuedRoleWrite = roleStore.SetRoleAsync("Queued", EfProjectPermissionMask.Read, "acme").AsTask();
+      roleStore.Dispose();
+
+      var queuedRoleThrewDisposed = false;
+
+      try
+      {
+         await queuedRoleWrite.WaitAsync(TimeSpan.FromSeconds(3));
+      }
+      catch (ObjectDisposedException)
+      {
+         queuedRoleThrewDisposed = true;
+      }
+
+      roleRelease.TrySetResult();
+      await inFlightRefresh.WaitAsync(TimeSpan.FromSeconds(3));
+      await Assert.That(queuedRoleThrewDisposed).IsTrue();
+
+      var memEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+      var memRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+      var memInterceptor = new SqlCommandGateInterceptor(
+         static sql => sql.Contains("PermissionGroups", StringComparison.OrdinalIgnoreCase)
+            && sql.Contains("SELECT", StringComparison.OrdinalIgnoreCase),
+         async _ =>
+         {
+            memEntered.TrySetResult();
+            await memRelease.Task.ConfigureAwait(false);
+         },
+         maxMatches: 1,
+         beforeExecution: false);
+
+      var memOptions = new DbContextOptionsBuilder<BeskarPermissionsDbContext>()
+         .UseSqlite(connectionString)
+         .AddInterceptors(memInterceptor)
+         .Options;
+
+      var memStore = new EfCorePermissionMembershipStore<BeskarPermissionsDbContext>(
+         new DelegateDbContextFactory(memOptions),
+         clock);
+
+      var inFlightUpsert = memStore.UpsertGroupAsync("g:inflight", "InFlight", "acme").AsTask();
+      await memEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+      var queuedDelete = memStore.DeleteGroupAsync("g:inflight", "acme").AsTask();
+      memStore.Dispose();
+
+      var queuedMemThrewDisposed = false;
+
+      try
+      {
+         await queuedDelete.WaitAsync(TimeSpan.FromSeconds(3));
+      }
+      catch (ObjectDisposedException)
+      {
+         queuedMemThrewDisposed = true;
+      }
+
+      memRelease.TrySetResult();
+      await inFlightUpsert.WaitAsync(TimeSpan.FromSeconds(3));
+      await Assert.That(queuedMemThrewDisposed).IsTrue();
+   }
+
+   [Test]
+   public async Task PrimaryKeysUseFixedWidthKeyHashAndPermissionOverridesIndexesGroupLookup()
+   {
+      await using var db = await SqliteTestDatabase<BeskarPermissionsDbContext>.CreateAsync(static o => new BeskarPermissionsDbContext(o));
+      await using var ctx = db.CreateDbContext();
+
+      Type[] entityTypes =
+      [
+         typeof(PermissionRoleEntity),
+         typeof(PermissionGroupEntity),
+         typeof(PermissionGroupMemberEntity),
+         typeof(PermissionRoleAssignmentEntity),
+         typeof(PermissionOverrideEntity),
+         typeof(MfaElevationEntity)
+      ];
+
+      for (var i = 0; i < entityTypes.Length; i++)
+      {
+         var et = ctx.Model.FindEntityType(entityTypes[i])!;
+         var pk = et.FindPrimaryKey()!;
+         await Assert.That(pk.Properties.Count).IsEqualTo(1);
+         await Assert.That(pk.Properties[0].Name).IsEqualTo("KeyHash");
+         await Assert.That(pk.Properties[0].GetMaxLength()).IsEqualTo(64);
+         await Assert.That(pk.Properties[0].IsUnicode()).IsFalse();
+      }
+
+      var overrideIndexes = ctx.Model.FindEntityType(typeof(PermissionOverrideEntity))!
+         .GetIndexes()
+         .Select(static idx => string.Join(',', idx.Properties.Select(static p => p.Name)))
+         .ToHashSet(StringComparer.Ordinal);
+      await Assert.That(overrideIndexes.Contains("TenantId,PrincipalKind,PrincipalId")).IsTrue();
+
+      var memberIndexes = ctx.Model.FindEntityType(typeof(PermissionGroupMemberEntity))!
+         .GetIndexes()
+         .Select(static idx => string.Join(',', idx.Properties.Select(static p => p.Name)))
+         .ToHashSet(StringComparer.Ordinal);
+      await Assert.That(memberIndexes.Contains("TenantId,GroupId")).IsTrue();
+
+      var clock = new EfTestClock(new DateTimeOffset(2026, 9, 1, 10, 0, 0, TimeSpan.Zero));
+      var longTenant = new string('t', 128);
+      var longSubject = new string('u', 128);
+      var longSession = new string('s', 128);
+      var longScope = PermissionScope.Project(new string('p', 120));
+      var elevations = new EfCoreMfaElevationStore<BeskarPermissionsDbContext>(db.Factory, clock);
+
+      await elevations.GrantElevationAsync(longSubject, TimeSpan.FromMinutes(10), longTenant, longSession, longScope);
+      await elevations.GrantElevationAsync("Alice", TimeSpan.FromMinutes(10), "Acme", "SessA", PermissionScope.Project("Alpha"));
+      await elevations.GrantElevationAsync("alice", TimeSpan.FromMinutes(10), "acme", "sessa", PermissionScope.Project("alpha"));
+
+      await using var verifyCtx = db.CreateDbContext();
+      var allElevations = await verifyCtx.MfaElevations.AsNoTracking().ToListAsync();
+      await Assert.That(allElevations.Count).IsEqualTo(3);
+      await Assert.That(allElevations.Select(static e => e.KeyHash).Distinct(StringComparer.Ordinal).Count()).IsEqualTo(3);
+      await Assert.That(allElevations.All(static e => e.KeyHash.Length == 64)).IsTrue();
+   }
+
    private sealed class DelegateDbContextFactory(DbContextOptions<BeskarPermissionsDbContext> options) : IDbContextFactory<BeskarPermissionsDbContext>
    {
       public BeskarPermissionsDbContext CreateDbContext()

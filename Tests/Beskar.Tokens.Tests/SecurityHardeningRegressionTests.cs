@@ -236,4 +236,137 @@ public sealed class SecurityHardeningRegressionTests
 
       await Assert.That(threw).IsTrue();
    }
+
+   [Test]
+   public async Task UnpairedUtf16SurrogateJsonEscapesFailClosedWithoutThrowingAcrossTokenValidators()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+      var key = Convert.FromHexString("707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f");
+      using var sym = new InMemorySymmetricTokenKeyProvider("k1", key, clock);
+      using var asym = new InMemoryAsymmetricTokenKeyProvider(clock);
+      var jwt = new JwtTokenService(sym, asym, timeProvider: clock);
+      var paseto = new PasetoTokenService(sym, asym, timeProvider: clock);
+      var actions = new ActionTokenService(sym, new InMemoryOneTimeTokenConsumptionStore(clock), timeProvider: clock);
+
+      var badHeaderKeyB64 = Base64Url.EncodeToString("{\"alg\":\"HS256\",\"\\uD800\":\"x\"}"u8);
+      var badHeaderValB64 = Base64Url.EncodeToString("{\"alg\":\"HS256\",\"kid\":\"\\uD800\"}"u8);
+      var payloadB64 = Base64Url.EncodeToString("{\"sub\":\"u1\",\"exp\":2000000000}"u8);
+      var dummySigB64 = Base64Url.EncodeToString(new byte[32]);
+
+      var headerKeyRes = jwt.Validate($"{badHeaderKeyB64}.{payloadB64}.{dummySigB64}".AsSpan(), new JwtValidationOptions
+      {
+         AllowedAlgorithms = [JwtAlgorithm.HS256]
+      });
+      await Assert.That(headerKeyRes.Failed).IsTrue();
+      await Assert.That(headerKeyRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidHeader);
+
+      var headerValRes = jwt.Validate($"{badHeaderValB64}.{payloadB64}.{dummySigB64}".AsSpan(), new JwtValidationOptions
+      {
+         AllowedAlgorithms = [JwtAlgorithm.HS256]
+      });
+      await Assert.That(headerValRes.Failed).IsTrue();
+      await Assert.That(headerValRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidHeader);
+
+      var validHeaderB64 = Base64Url.EncodeToString("{\"alg\":\"HS256\",\"kid\":\"k1\"}"u8);
+      var badPayloadValB64 = Base64Url.EncodeToString("{\"sub\":\"u1\",\"custom\":\"\\uD800\",\"exp\":2000000000}"u8);
+      var signingInput = Encoding.ASCII.GetBytes($"{validHeaderB64}.{badPayloadValB64}");
+      var mac = HMACSHA256.HashData(key, signingInput);
+      var badPayloadJwt = $"{validHeaderB64}.{badPayloadValB64}.{Base64Url.EncodeToString(mac)}";
+      var badPayloadRes = jwt.Validate(badPayloadJwt.AsSpan(), new JwtValidationOptions
+      {
+         AllowedAlgorithms = [JwtAlgorithm.HS256]
+      });
+      await Assert.That(badPayloadRes.Failed).IsTrue();
+      await Assert.That(badPayloadRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidPayload);
+
+      var badFooterKeyB64 = Base64Url.EncodeToString("{\"\\uD800\":\"x\"}"u8);
+      var badFooterValB64 = Base64Url.EncodeToString("{\"kid\":\"\\uD800\"}"u8);
+      var pasetoBodyB64 = Base64Url.EncodeToString(new byte[80]);
+      var pasetoFooterKeyRes = paseto.Validate($"v4.local.{pasetoBodyB64}.{badFooterKeyB64}".AsSpan());
+      await Assert.That(pasetoFooterKeyRes.Failed).IsTrue();
+      await Assert.That(pasetoFooterKeyRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidFooter);
+
+      var pasetoFooterValRes = paseto.Validate($"v4.local.{pasetoBodyB64}.{badFooterValB64}".AsSpan());
+      await Assert.That(pasetoFooterValRes.Failed).IsTrue();
+      await Assert.That(pasetoFooterValRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidFooter);
+
+      var jwksRes = asym.ImportJwksJson("{\"\\uD800\":\"x\"}".AsSpan());
+      await Assert.That(jwksRes.Failed).IsTrue();
+      await Assert.That(jwksRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidPayload);
+
+      var mw = new BeskarTokenAuthenticationMiddleware(
+         static _ => Task.CompletedTask,
+         jwtService: jwt,
+         pasetoService: paseto);
+      var ctx = new DefaultHttpContext();
+      ctx.Response.Body = new MemoryStream();
+      ctx.Request.Headers["Authorization"] = $"Bearer {badHeaderKeyB64}.{payloadB64}.{dummySigB64}";
+      await mw.InvokeAsync(ctx);
+      await Assert.That(ctx.Response.StatusCode).IsEqualTo(StatusCodes.Status401Unauthorized);
+
+      var actionSurrogateRes = actions.Issue(new ActionTokenRequest
+      {
+         Purpose = ActionTokenPurpose.PasswordReset,
+         SubjectId = "u1",
+         Metadata = [new TokenClaim("\uD800", "a"), new TokenClaim("\uD801", "b")]
+      });
+      await Assert.That(actionSurrogateRes.Failed).IsTrue();
+      await Assert.That(actionSurrogateRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidArgument);
+   }
+
+   [Test]
+   public async Task RevocationStoreRemainsFailClosedDuringConcurrentActiveEvictionAndBoundsOvershoot()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+      var store = new InMemoryTokenRevocationProvider(clock, maxEntries: 64, pruneThreshold: 64, failClosedOnActiveEviction: true);
+
+      for (var i = 0; i < 64; i++)
+      {
+         store.Revoke($"victim-{i}", clock.GetUtcNow().AddMinutes(10 + i));
+      }
+
+      var sawFalseOnRevoked = 0;
+      using var startGate = new ManualResetEventSlim(false);
+
+      var readerTasks = new Task[4];
+
+      for (var r = 0; r < readerTasks.Length; r++)
+      {
+         readerTasks[r] = Task.Run(() =>
+         {
+            startGate.Wait();
+
+            for (var iter = 0; iter < 5000; iter++)
+            {
+               if (!store.IsRevoked("victim-0".AsSpan()))
+               {
+                  Interlocked.Increment(ref sawFalseOnRevoked);
+               }
+            }
+         });
+      }
+
+      var writerTasks = new Task[4];
+
+      for (var w = 0; w < writerTasks.Length; w++)
+      {
+         var workerId = w;
+         writerTasks[w] = Task.Run(() =>
+         {
+            startGate.Wait();
+
+            for (var iter = 0; iter < 100; iter++)
+            {
+               store.Revoke($"flood-{workerId}-{iter}", clock.GetUtcNow().AddHours(2));
+            }
+         });
+      }
+
+      startGate.Set();
+      await Task.WhenAll([.. readerTasks, .. writerTasks]);
+
+      await Assert.That(sawFalseOnRevoked).IsEqualTo(0);
+      await Assert.That(store.ActiveEvictionWatermarkUtc).IsNotNull();
+      await Assert.That(store.Count).IsLessThanOrEqualTo(68);
+   }
 }

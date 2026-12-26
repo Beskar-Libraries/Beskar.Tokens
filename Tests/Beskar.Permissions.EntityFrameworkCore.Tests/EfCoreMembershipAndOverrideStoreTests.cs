@@ -182,6 +182,7 @@ public sealed class EfCoreMembershipAndOverrideStoreTests
       {
          ctx.PermissionOverrides.Add(new PermissionOverrideEntity
          {
+            KeyHash = PermissionEntityKeyHash.ForOverride("Project", "acme", (byte)PermissionPrincipalKind.Subject, "user:x", string.Empty),
             PermissionSet = "Project",
             TenantId = "acme",
             PrincipalKind = (byte)PermissionPrincipalKind.Subject,

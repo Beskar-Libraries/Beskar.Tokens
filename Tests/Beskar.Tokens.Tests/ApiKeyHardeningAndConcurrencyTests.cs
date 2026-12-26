@@ -248,6 +248,58 @@ public sealed class ApiKeyHardeningAndConcurrencyTests
       await Assert.That(wrongCustomEnv.Error.Code).IsEqualTo(TokenErrorCode.PrefixMismatch);
    }
 
+   [Test]
+   public async Task ApiKeyServiceFailsClosedOnUndefinedStatusEnforcesMaxKeyLengthAndUnifiesInvalidSignatureMessages()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+      using var pepper = InMemorySymmetricTokenKeyProvider.CreateRandom(32, "pep", clock);
+      var store = new InterceptingApiKeyStore();
+      var service = new ApiKeyService(store, pepper, timeProvider: clock, options: new ApiKeyOptions { MaxKeyLength = 60 });
+
+      var stagingRes = await service.CreateAsync(new ApiKeyCreateRequest
+      {
+         OwnerId = "owner-len",
+         Environment = ApiKeyEnvironment.Staging
+      });
+      await Assert.That(stagingRes.Failed).IsTrue();
+      await Assert.That(stagingRes.Error.Code).IsEqualTo(TokenErrorCode.PayloadTooLarge);
+
+      var longPrefixRes = await service.CreateAsync(new ApiKeyCreateRequest
+      {
+         OwnerId = "owner-len",
+         Prefix = "acme-corp"
+      });
+      await Assert.That(longPrefixRes.Failed).IsTrue();
+      await Assert.That(longPrefixRes.Error.Code).IsEqualTo(TokenErrorCode.PayloadTooLarge);
+
+      var liveKey = (await service.CreateAsync(new ApiKeyCreateRequest { OwnerId = "owner-ok" })).Success;
+
+      var unknownKey = BuildSignedChecksumKey("bsk", "live", "ZZZZZZZZZZZZ", "0123456789abcdef0123456789abcdef");
+      var secretPos = liveKey.PlaintextKey.IndexOf(liveKey.Record.PublicId, StringComparison.Ordinal) + liveKey.Record.PublicId.Length + 1;
+      var wrongSecret = liveKey.PlaintextKey.Substring(secretPos, 32);
+      var tamperedSecret = (wrongSecret[0] == 'A' ? 'B' : 'A') + wrongSecret[1..];
+      var badSecretKey = BuildSignedChecksumKey("bsk", "live", liveKey.Record.PublicId, tamperedSecret);
+
+      var unknownRes = await service.ValidateAsync(unknownKey.AsMemory());
+      var badSecretRes = await service.ValidateAsync(badSecretKey.AsMemory());
+      await Assert.That(unknownRes.Failed).IsTrue();
+      await Assert.That(badSecretRes.Failed).IsTrue();
+      await Assert.That(unknownRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidSignature);
+      await Assert.That(badSecretRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidSignature);
+      await Assert.That(unknownRes.Error.Message).IsEqualTo(badSecretRes.Error.Message);
+
+      store.OnFindByPublicIdAsync = async id =>
+      {
+         var rec = await store.FindDirectAsync(id);
+         return rec is null ? null : rec with { Status = (ApiKeyStatus)0 };
+      };
+
+      var undefinedStatusRes = await service.ValidateAsync(liveKey.PlaintextKey.AsMemory());
+      store.OnFindByPublicIdAsync = null;
+      await Assert.That(undefinedStatusRes.Failed).IsTrue();
+      await Assert.That(undefinedStatusRes.Error.Code).IsEqualTo(TokenErrorCode.Revoked);
+   }
+
    private static string BuildSignedChecksumKey(string prefix, string env, string publicId, string secret)
    {
       var body = $"{prefix}_{env}_{publicId}_{secret}";

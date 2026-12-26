@@ -19,16 +19,15 @@ public sealed class EfCoreSchemaDiAndConcurrencyComprehensiveTests
    private static readonly DateTimeOffset BaseTime = new(2026, 10, 1, 12, 0, 0, TimeSpan.Zero);
 
    [Test]
-   [Arguments(typeof(PermissionRoleEntity), "PermissionRoles", 3)]
-   [Arguments(typeof(PermissionGroupEntity), "PermissionGroups", 2)]
-   [Arguments(typeof(PermissionGroupMemberEntity), "PermissionGroupMembers", 3)]
-   [Arguments(typeof(PermissionRoleAssignmentEntity), "PermissionRoleAssignments", 5)]
-   [Arguments(typeof(PermissionOverrideEntity), "PermissionOverrides", 5)]
-   [Arguments(typeof(MfaElevationEntity), "MfaElevations", 4)]
+   [Arguments(typeof(PermissionRoleEntity), "PermissionRoles")]
+   [Arguments(typeof(PermissionGroupEntity), "PermissionGroups")]
+   [Arguments(typeof(PermissionGroupMemberEntity), "PermissionGroupMembers")]
+   [Arguments(typeof(PermissionRoleAssignmentEntity), "PermissionRoleAssignments")]
+   [Arguments(typeof(PermissionOverrideEntity), "PermissionOverrides")]
+   [Arguments(typeof(MfaElevationEntity), "MfaElevations")]
    public async Task ModelBuilderConfiguresCanonicalTableNamesAndPrimaryKeysAcrossAllContextStyles(
       Type entityClrType,
-      string expectedTableName,
-      int expectedKeyColumnCount)
+      string expectedTableName)
    {
       await using var standalone = await SqliteTestDatabase<BeskarPermissionsDbContext>.CreateAsync(static o => new BeskarPermissionsDbContext(o));
       await using var derived = await SqliteTestDatabase<DerivedPermissionsDbContext>.CreateAsync(static o => new DerivedPermissionsDbContext(o));
@@ -45,7 +44,10 @@ public sealed class EfCoreSchemaDiAndConcurrencyComprehensiveTests
          var entityType = contexts[i].Model.FindEntityType(entityClrType);
          await Assert.That(entityType).IsNotNull();
          await Assert.That(entityType!.GetTableName()).IsEqualTo(expectedTableName);
-         await Assert.That(entityType.FindPrimaryKey()!.Properties.Count).IsEqualTo(expectedKeyColumnCount);
+         var pk = entityType.FindPrimaryKey()!;
+         await Assert.That(pk.Properties.Count).IsEqualTo(1);
+         await Assert.That(pk.Properties[0].Name).IsEqualTo("KeyHash");
+         await Assert.That(pk.Properties[0].GetMaxLength()).IsEqualTo(64);
       }
    }
 
@@ -196,8 +198,10 @@ public sealed class EfCoreSchemaDiAndConcurrencyComprehensiveTests
    [Arguments(typeof(PermissionGroupEntity), "TenantId,ScopeKey")]
    [Arguments(typeof(PermissionGroupEntity), "TenantId,ParentGroupId")]
    [Arguments(typeof(PermissionGroupMemberEntity), "TenantId,SubjectId")]
+   [Arguments(typeof(PermissionGroupMemberEntity), "TenantId,GroupId")]
    [Arguments(typeof(PermissionRoleAssignmentEntity), "TenantId,PrincipalKind,PrincipalId,ScopeKey")]
    [Arguments(typeof(PermissionOverrideEntity), "PermissionSet,TenantId,PrincipalKind,PrincipalId")]
+   [Arguments(typeof(PermissionOverrideEntity), "TenantId,PrincipalKind,PrincipalId")]
    [Arguments(typeof(MfaElevationEntity), "TenantId,SubjectId,ExpiresAtUtcTicks")]
    [Arguments(typeof(MfaElevationEntity), "ExpiresAtUtcTicks")]
    public async Task EntityConfigurationsDeclareAllExpectedQueryIndexes(Type entityClrType, string expectedColumnsCsv)

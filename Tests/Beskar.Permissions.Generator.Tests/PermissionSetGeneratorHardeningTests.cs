@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Reflection;
 using System.Runtime.Loader;
+using System.Text;
 using System.Text.Json;
 using Microsoft.CodeAnalysis;
 using TUnit.Assertions;
@@ -352,5 +353,229 @@ public sealed class PermissionSetGeneratorHardeningTests
       var bp0004 = ulongResult.Diagnostics.FirstOrDefault(static d => d.Id == "BP0004");
       await Assert.That(bp0004).IsNotNull();
       await Assert.That(bp0004!.GetMessage().Contains("18446744073709551615", StringComparison.Ordinal)).IsTrue();
+   }
+
+   [Test]
+   public async Task ScopeAndMaskEnumMembersCompileCleanlyAndParseAtRuntime()
+   {
+      const string source = """
+         using Beskar.Permissions.Contracts.Attributes;
+
+         namespace SampleApp;
+
+         [PermissionSet]
+         public enum ParameterShadowPerm
+         {
+            [Permission("items:scope")]
+            scope = 0,
+            [Permission("items:mask")]
+            mask = 1
+         }
+         """;
+
+      var (runResult, outputCompilation, diagnostics) = GeneratorTestHarness.Run(source);
+      var errorsAndWarnings = diagnostics.Where(static d => d.Severity is DiagnosticSeverity.Error or DiagnosticSeverity.Warning).ToList();
+      var diagText = string.Join(" | ", errorsAndWarnings.Select(static d => $"{d.Id}: {d.GetMessage()}"));
+
+      await Assert.That(runResult.GeneratedTrees.Length).IsEqualTo(1);
+      await Assert.That(diagText).IsEqualTo(string.Empty);
+
+      using var peStream = new MemoryStream();
+      var emitResult = outputCompilation.Emit(peStream);
+      await Assert.That(emitResult.Success).IsTrue();
+
+      peStream.Position = 0;
+      var loadContext = new AssemblyLoadContext("ParamShadowContext", isCollectible: true);
+
+      try
+      {
+         var assembly = loadContext.LoadFromStream(peStream);
+         var catalogType = assembly.GetType("SampleApp.ParameterShadowPermCatalog", throwOnError: true)!;
+         var catalogInstance = catalogType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
+         var maskType = assembly.GetType("SampleApp.ParameterShadowPermMask", throwOnError: true)!;
+         var scopeProp = maskType.GetProperty("scope", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
+         var maskProp = maskType.GetProperty("mask", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
+
+         var tryParse = maskType.GetMethod(
+            "TryParseScopes",
+            BindingFlags.Public | BindingFlags.Static)!;
+
+         var formatScopes = catalogType.GetMethod("FormatScopes")!;
+         var scopeText = (string)formatScopes.Invoke(catalogInstance, [scopeProp, ' '])!;
+         var maskText = (string)formatScopes.Invoke(catalogInstance, [maskProp, ' '])!;
+
+         await Assert.That(scopeText).IsEqualTo("items:scope");
+         await Assert.That(maskText).IsEqualTo("items:mask");
+         await Assert.That(tryParse).IsNotNull();
+      }
+      finally
+      {
+         loadContext.Unload();
+      }
+   }
+
+   [Test]
+   public async Task CollidingAndLowercaseMaskTypeNamesCompileWithoutWarningsOrRecursion()
+   {
+      string[] validMaskNames = ["Permissions", "Roles", "Instance", "Read", "Write", "permission", "appmask"];
+
+      for (var i = 0; i < validMaskNames.Length; i++)
+      {
+         var maskName = validMaskNames[i];
+         var source = $$"""
+            using Beskar.Permissions.Contracts.Attributes;
+
+            namespace SampleApp;
+
+            [PermissionSet(MaskTypeName = "{{maskName}}")]
+            public enum MaskCollisionPerm{{i}}
+            {
+               [Permission("items:read")]
+               View = 0,
+               [Permission("items:write")]
+               Edit = 1
+            }
+            """;
+
+         var (runResult, outputCompilation, diagnostics) = GeneratorTestHarness.Run(source);
+         var errorsAndWarnings = diagnostics.Where(static d => d.Severity is DiagnosticSeverity.Error or DiagnosticSeverity.Warning).ToList();
+         var diagText = string.Join(" | ", errorsAndWarnings.Select(static d => $"{d.Id}: {d.GetMessage()}"));
+
+         await Assert.That(runResult.GeneratedTrees.Length).IsEqualTo(1);
+         await Assert.That(diagText).IsEqualTo(string.Empty);
+
+         if (maskName == "Permissions")
+         {
+            using var peStream = new MemoryStream();
+            var emitResult = outputCompilation.Emit(peStream);
+            await Assert.That(emitResult.Success).IsTrue();
+
+            peStream.Position = 0;
+            var loadContext = new AssemblyLoadContext("PermissionsMaskNameContext", isCollectible: true);
+
+            try
+            {
+               var assembly = loadContext.LoadFromStream(peStream);
+               var catalogType = assembly.GetType("SampleApp.PermissionsCatalog", throwOnError: true)!;
+               var catalogInstance = catalogType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
+               var allVal = catalogType.GetProperty("All", BindingFlags.Public | BindingFlags.Instance)!.GetValue(catalogInstance)!;
+               var count = (int)allVal.GetType().GetProperty("Count")!.GetValue(allVal)!;
+               await Assert.That(count).IsEqualTo(2);
+            }
+            finally
+            {
+               loadContext.Unload();
+            }
+         }
+      }
+
+      string[] reservedMemberMaskNames = ["All", "Empty", "Count", "Parse", "TryParse"];
+
+      for (var i = 0; i < reservedMemberMaskNames.Length; i++)
+      {
+         var maskName = reservedMemberMaskNames[i];
+         var source = $$"""
+            using Beskar.Permissions.Contracts.Attributes;
+
+            namespace SampleApp;
+
+            [PermissionSet(MaskTypeName = "{{maskName}}")]
+            public enum ReservedMaskNamePerm{{i}}
+            {
+               [Permission("items:read")]
+               View = 0
+            }
+            """;
+
+         var (runResult, _, _) = GeneratorTestHarness.Run(source);
+         await Assert.That(runResult.Diagnostics.Any(static d => d.Id == "BP0010")).IsTrue();
+         await Assert.That(runResult.GeneratedTrees.Length).IsEqualTo(0);
+      }
+   }
+
+   [Test]
+   public async Task MixedCaseWildcardPrefixesAreAllAcceptedByTryParseScopeAtRuntime()
+   {
+      const string source = """
+         using Beskar.Permissions.Contracts.Attributes;
+
+         namespace SampleApp;
+
+         [PermissionSet(Prefix = "app")]
+         [PermissionRole("Ops", "app:orders:*")]
+         public enum MixedCaseWildcardPerm
+         {
+            [Permission("APP:orders:read")]
+            Read = 0,
+            [Permission("app:Orders:write")]
+            Write = 1
+         }
+         """;
+
+      var (runResult, outputCompilation, diagnostics) = GeneratorTestHarness.Run(source);
+      var errorsAndWarnings = diagnostics.Where(static d => d.Severity is DiagnosticSeverity.Error or DiagnosticSeverity.Warning).ToList();
+      var diagText = string.Join(" | ", errorsAndWarnings.Select(static d => $"{d.Id}: {d.GetMessage()}"));
+
+      await Assert.That(runResult.GeneratedTrees.Length).IsEqualTo(1);
+      await Assert.That(diagText).IsEqualTo(string.Empty);
+
+      using var peStream = new MemoryStream();
+      var emitResult = outputCompilation.Emit(peStream);
+      await Assert.That(emitResult.Success).IsTrue();
+
+      peStream.Position = 0;
+      var loadContext = new AssemblyLoadContext("MixedCaseWildcardContext", isCollectible: true);
+
+      try
+      {
+         var assembly = loadContext.LoadFromStream(peStream);
+         var maskType = assembly.GetType("SampleApp.MixedCaseWildcardPermMask", throwOnError: true)!;
+         var allVal = maskType.GetProperty("All", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
+
+         string[] patterns = ["app:orders:*", "APP:orders:*", "app:Orders:*", "app:*", "APP:*"];
+
+         for (var i = 0; i < patterns.Length; i++)
+         {
+            var parsed = JsonSerializer.Deserialize(string.Create(CultureInfo.InvariantCulture, $"\"{patterns[i]}\""), maskType)!;
+            await Assert.That(parsed).IsEqualTo(allVal);
+         }
+      }
+      finally
+      {
+         loadContext.Unload();
+      }
+   }
+
+   [Test]
+   public async Task Exhaustive256MemberSbyteEnumCompilesWithoutWarningsAndMapsAllValues()
+   {
+      var sb = new StringBuilder();
+      sb.AppendLine("using Beskar.Permissions.Contracts.Attributes;");
+      sb.AppendLine("namespace SampleApp;");
+      sb.AppendLine("[PermissionSet]");
+      sb.AppendLine("public enum Full256SbytePerm : sbyte");
+      sb.AppendLine("{");
+
+      for (var i = 0; i < 256; i++)
+      {
+         var enumVal = i - 128;
+         sb.Append("   [Permission(Bit = ");
+         sb.Append(i.ToString(CultureInfo.InvariantCulture));
+         sb.AppendLine(")]");
+         sb.Append("   Perm");
+         sb.Append(i.ToString(CultureInfo.InvariantCulture));
+         sb.Append(" = ");
+         sb.Append(enumVal.ToString(CultureInfo.InvariantCulture));
+         sb.AppendLine(i < 255 ? "," : string.Empty);
+      }
+
+      sb.AppendLine("}");
+
+      var (runResult, _, diagnostics) = GeneratorTestHarness.Run(sb.ToString());
+      var errorsAndWarnings = diagnostics.Where(static d => d.Severity is DiagnosticSeverity.Error or DiagnosticSeverity.Warning).ToList();
+      var diagText = string.Join(" | ", errorsAndWarnings.Select(static d => $"{d.Id}: {d.GetMessage()}"));
+
+      await Assert.That(runResult.GeneratedTrees.Length).IsEqualTo(1);
+      await Assert.That(diagText).IsEqualTo(string.Empty);
    }
 }

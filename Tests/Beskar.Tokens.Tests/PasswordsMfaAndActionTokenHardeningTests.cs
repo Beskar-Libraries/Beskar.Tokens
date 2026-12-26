@@ -301,4 +301,46 @@ public sealed class PasswordsMfaAndActionTokenHardeningTests
       clock.Advance(TimeSpan.FromMinutes(11));
       await Assert.That(replay.TryResetFailuresIfNotLockedOut("alice", clock.GetUtcNow())).IsTrue();
    }
+
+   [Test]
+   public async Task MfaReplayStoreResetsExpiredTimeStepBuildOtpAuthUriAcceptsPadded128ByteSecretBase32ZeroesOnFailureAndPhcRejectsZeroCosts()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+      var replay = new InMemoryMfaReplayStore(clock);
+      var totp = new TotpService(replay, timeProvider: clock);
+      var secret = RandomNumberGenerator.GetBytes(20);
+
+      var opts15 = new TotpOptions { PeriodSeconds = 15, AllowedBackwardSteps = 1, AllowedForwardSteps = 1 };
+      var opts30 = new TotpOptions { PeriodSeconds = 30, AllowedBackwardSteps = 1, AllowedForwardSteps = 1 };
+
+      var code15 = new char[6];
+      await Assert.That(totp.TryComputeTotp(secret, code15, out _, options: opts15)).IsTrue();
+      var verify15 = totp.VerifyTotp(secret, code15, "user-period-change", opts15);
+      await Assert.That(verify15.Failed).IsFalse();
+
+      clock.Advance(TimeSpan.FromMinutes(5));
+
+      var code30 = new char[6];
+      await Assert.That(totp.TryComputeTotp(secret, code30, out _, options: opts30)).IsTrue();
+      var verify30 = totp.VerifyTotp(secret, code30, "user-period-change", opts30);
+      await Assert.That(verify30.Failed).IsFalse();
+
+      var secret128 = RandomNumberGenerator.GetBytes(128);
+      var padded128 = Base32Codec.Encode(secret128) + "===";
+      var uri = TotpService.BuildOtpAuthUri("Beskar", "alice", padded128);
+      await Assert.That(uri).Contains("secret=" + Base32Codec.Encode(secret128));
+
+      var partialBuf = new byte[32];
+      var decodeFailed = Base32Codec.TryDecode("JBSWY3DPEHPK3PXP!".AsSpan(), partialBuf, out var written);
+      await Assert.That(decodeFailed).IsFalse();
+      await Assert.That(written).IsEqualTo(0);
+      await Assert.That(partialBuf.All(static b => b == 0)).IsTrue();
+
+      var hasher = new Argon2idPasswordHasher(options: PasswordHasherOptions.Testing);
+      var zeroCostRes = hasher.VerifyPassword(
+         "Secret!123".AsSpan(),
+         "$argon2id$v=19$m=0,t=0,p=0$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".AsSpan());
+      await Assert.That(zeroCostRes.IsValid).IsFalse();
+      await Assert.That(zeroCostRes.Error?.Code).IsEqualTo(TokenErrorCode.MalformedToken);
+   }
 }

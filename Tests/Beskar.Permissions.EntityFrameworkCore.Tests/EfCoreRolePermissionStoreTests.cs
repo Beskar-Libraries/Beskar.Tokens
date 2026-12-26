@@ -114,6 +114,7 @@ public sealed class EfCoreRolePermissionStoreTests
       {
          ctx.PermissionRoles.Add(new PermissionRoleEntity
          {
+            KeyHash = PermissionEntityKeyHash.ForRole("Project", "acme", "CORRUPTED"),
             PermissionSet = "Project",
             TenantId = "acme",
             RoleName = "Corrupted",

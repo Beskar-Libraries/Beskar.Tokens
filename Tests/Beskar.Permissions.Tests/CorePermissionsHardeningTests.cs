@@ -496,4 +496,163 @@ public sealed class CorePermissionsHardeningTests
       await Assert.That(expiredMembers.Count).IsEqualTo(1);
       await Assert.That(expiredMembers[0]).IsEqualTo("jit:active");
    }
+
+   [Test]
+   public async Task EmptyRequiredMaskFailsClosedUnderNoneMode()
+   {
+      var clock = new PermissionsTestClock(new DateTimeOffset(2026, 8, 1, 12, 0, 0, TimeSpan.Zero));
+      var engine = new PermissionPolicyEngine<SmallAppPermissionMask>(SmallAppPermissionCatalog.Instance, clock);
+
+      var noneEmptyReq = new PermissionEvaluationRequest<SmallAppPermissionMask>
+      {
+         IsAuthenticated = true,
+         SubjectId = "user:alice",
+         GrantedMask = SmallAppPermissionMask.OrdersRead,
+         RequiredMask = SmallAppPermissionMask.Empty,
+         Mode = PermissionCheckMode.None
+      };
+
+      var result = engine.Evaluate(in noneEmptyReq);
+
+      await Assert.That(result.IsAllowed).IsFalse();
+      await Assert.That(result.DenyReason).IsEqualTo(PermissionDenyReason.MissingPermissions);
+   }
+
+   [Test]
+   public async Task MfaElevationGrantExpirationAndBindingInvariantsAreEnforcedByEvaluatorAndEngine()
+   {
+      var now = new DateTimeOffset(2026, 8, 1, 12, 0, 0, TimeSpan.Zero);
+      var clock = new PermissionsTestClock(now);
+      var roleStore = new InMemoryRolePermissionStore<DomainProjectPermissionMask>(DomainProjectPermissionCatalog.Instance);
+      var engine = new PermissionPolicyEngine<DomainProjectPermissionMask>(DomainProjectPermissionCatalog.Instance, clock);
+      var elevationStore = new FixedMfaElevationStore(null);
+      var evaluator = new ScopedPermissionEvaluator<DomainProjectPermissionMask>(
+         engine,
+         roleStore,
+         elevationStore: elevationStore);
+
+      var baseReq = new ScopedPermissionEvaluationRequest<DomainProjectPermissionMask>
+      {
+         IsAuthenticated = true,
+         SubjectId = "user:alice",
+         TenantId = "acme",
+         SessionId = "sess-a",
+         ScopeHierarchy = [PermissionScope.Global, PermissionScope.Project("alpha")],
+         DirectGrants = DomainProjectPermissionMask.Delete,
+         RequiredMask = DomainProjectPermissionMask.Delete,
+         RequireMfa = true
+      };
+
+      elevationStore.Grant = new MfaElevationGrant(
+         SubjectId: "user:alice",
+         TenantId: "acme",
+         SessionId: "sess-a",
+         Scope: PermissionScope.Project("alpha"),
+         VerifiedAtUtc: now.AddMinutes(-5),
+         ExpiresAtUtc: now.AddSeconds(-1));
+
+      var expiredGrantRes = await evaluator.EvaluateAsync(baseReq);
+      await Assert.That(expiredGrantRes.IsAllowed).IsFalse();
+
+      elevationStore.Grant = new MfaElevationGrant(
+         SubjectId: "user:bob",
+         TenantId: "acme",
+         SessionId: "sess-a",
+         Scope: PermissionScope.Global,
+         VerifiedAtUtc: now.AddMinutes(-1),
+         ExpiresAtUtc: now.AddMinutes(10));
+
+      var wrongSubjectRes = await evaluator.EvaluateAsync(baseReq);
+      await Assert.That(wrongSubjectRes.IsAllowed).IsFalse();
+
+      elevationStore.Grant = new MfaElevationGrant(
+         SubjectId: "user:alice",
+         TenantId: "other-tenant",
+         SessionId: "sess-a",
+         Scope: PermissionScope.Global,
+         VerifiedAtUtc: now.AddMinutes(-1),
+         ExpiresAtUtc: now.AddMinutes(10));
+
+      var wrongTenantRes = await evaluator.EvaluateAsync(baseReq);
+      await Assert.That(wrongTenantRes.IsAllowed).IsFalse();
+
+      elevationStore.Grant = new MfaElevationGrant(
+         SubjectId: "user:alice",
+         TenantId: "acme",
+         SessionId: "sess-b",
+         Scope: PermissionScope.Global,
+         VerifiedAtUtc: now.AddMinutes(-1),
+         ExpiresAtUtc: now.AddMinutes(10));
+
+      var wrongSessionRes = await evaluator.EvaluateAsync(baseReq);
+      await Assert.That(wrongSessionRes.IsAllowed).IsFalse();
+
+      elevationStore.Grant = new MfaElevationGrant(
+         SubjectId: "user:alice",
+         TenantId: "acme",
+         SessionId: "sess-a",
+         Scope: PermissionScope.Project("beta"),
+         VerifiedAtUtc: now.AddMinutes(-1),
+         ExpiresAtUtc: now.AddMinutes(10));
+
+      var wrongScopeRes = await evaluator.EvaluateAsync(baseReq);
+      await Assert.That(wrongScopeRes.IsAllowed).IsFalse();
+
+      elevationStore.Grant = new MfaElevationGrant(
+         SubjectId: "user:alice",
+         TenantId: "acme",
+         SessionId: "sess-a",
+         Scope: PermissionScope.Project("alpha"),
+         VerifiedAtUtc: now.AddMinutes(-1),
+         ExpiresAtUtc: now.AddMinutes(10));
+
+      var validGrantRes = await evaluator.EvaluateAsync(baseReq);
+      await Assert.That(validGrantRes.IsAllowed).IsTrue();
+
+      var expiredEngineReq = new PermissionEvaluationRequest<DomainProjectPermissionMask>
+      {
+         IsAuthenticated = true,
+         SubjectId = "user:alice",
+         TenantId = "acme",
+         GrantedMask = DomainProjectPermissionMask.Delete,
+         RequiredMask = DomainProjectPermissionMask.Delete,
+         RequireMfa = true,
+         MfaVerifiedAtUtc = now.AddMinutes(-2),
+         MfaElevationExpiresAtUtc = now
+      };
+
+      var expiredEngineRes = engine.Evaluate(in expiredEngineReq);
+      await Assert.That(expiredEngineRes.IsAllowed).IsFalse();
+      await Assert.That(expiredEngineRes.DenyReason).IsEqualTo(PermissionDenyReason.MfaExpired);
+   }
+
+   [Test]
+   public async Task ThrowingPermissionConditionFailsClosedAndEmitsAuditEvent()
+   {
+      var clock = new PermissionsTestClock(new DateTimeOffset(2026, 8, 1, 12, 0, 0, TimeSpan.Zero));
+      var observer = new CapturingPermissionAuditObserver();
+      var engine = new PermissionPolicyEngine<SmallAppPermissionMask>(
+         SmallAppPermissionCatalog.Instance,
+         clock,
+         observer);
+
+      var req = new PermissionEvaluationRequest<SmallAppPermissionMask>
+      {
+         IsAuthenticated = true,
+         SubjectId = "user:alice",
+         TenantId = "acme",
+         GrantedMask = SmallAppPermissionMask.OrdersWrite,
+         RequiredMask = SmallAppPermissionMask.OrdersWrite,
+         Resource = "order:42",
+         Action = "update"
+      };
+
+      var result = engine.EvaluateWithCondition(in req, "order:42", new ThrowingPermissionCondition());
+
+      await Assert.That(result.IsAllowed).IsFalse();
+      await Assert.That(result.DenyReason).IsEqualTo(PermissionDenyReason.ConditionFailed);
+      await Assert.That(observer.Events.Count).IsEqualTo(1);
+      await Assert.That(observer.Events[0].IsAllowed).IsFalse();
+      await Assert.That(observer.Events[0].DenyReason).IsEqualTo(PermissionDenyReason.ConditionFailed);
+   }
 }

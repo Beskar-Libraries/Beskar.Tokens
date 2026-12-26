@@ -310,6 +310,30 @@ public sealed class RfcHttpCookieBearerAndCidrConformanceTests
       await Assert.That(CidrMatcher.IsValidRule("2001:db8::/129".AsSpan())).IsFalse();
       await Assert.That(CidrMatcher.MatchesAny("192.0.2.1".AsSpan(), ["::/0"])).IsFalse();
       await Assert.That(CidrMatcher.MatchesAny("2001:db8::1".AsSpan(), ["0.0.0.0/0"])).IsFalse();
+
+      string[] malformedIpv6AndPrefixRules =
+      [
+         "::1%eth0/128",
+         "::1%foo\r\nbar/128",
+         "[::1]:99999/128",
+         "[::ffff:192.0.2.0]:443/120",
+         "::ffff:192.0.2.0%1/120",
+         "2001:db8::1%/128",
+         "::ffff:010.0.0.0/104",
+         "10.0.0.0/08",
+         "10.0.0.0/00",
+         "2001:db8::/032"
+      ];
+
+      for (var i = 0; i < malformedIpv6AndPrefixRules.Length; i++)
+      {
+         await Assert.That(CidrMatcher.IsValidRule(malformedIpv6AndPrefixRules[i].AsSpan())).IsFalse();
+      }
+
+      await Assert.That(CidrMatcher.MatchesAny("[::ffff:192.0.2.42]:9999".AsSpan(), ["192.0.2.0/24"])).IsFalse();
+      await Assert.That(CidrMatcher.MatchesAny("::ffff:192.0.2.42%evil\r\nheader".AsSpan(), ["192.0.2.0/24"])).IsFalse();
+      await Assert.That(CidrMatcher.MatchesAny("[2001:db8::1]:443".AsSpan(), ["2001:db8::/32"])).IsFalse();
+      await Assert.That(CidrMatcher.MatchesAny("2001:db8::1%eth0".AsSpan(), ["2001:db8::/32"])).IsFalse();
    }
 
    private static DefaultHttpContext CreateCookieRequestContext(string method, string token)
