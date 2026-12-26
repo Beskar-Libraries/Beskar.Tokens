@@ -32,6 +32,11 @@
 ![Repo Size](https://img.shields.io/github/repo-size/Beskar-Libraries/Beskar.Tokens.svg)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://raw.githubusercontent.com/Beskar-Libraries/Beskar.Tokens/main/LICENSE.md)
 
+> [!CAUTION]
+> **Security-Critical Authentication & Authorization Primitives**
+>
+> `Beskar.Tokens` and `Beskar.Permissions` provide low-level authentication, cryptography, and authorization building blocks. Only use these libraries if you understand authentication and security engineering (key lifecycle management, token validation, revocation, cookie/CSRF hardening, and threat modeling) and are prepared to review and test your integration carefully. If you want a turnkey managed identity solution, use an established identity provider instead.
+
 ## About
 
 - Built for **.NET 11**, NativeAOT-ready, and reflection-free on authentication and authorization hot paths.
