@@ -31,6 +31,7 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
    private readonly TokenAuditOptions _options;
    private readonly TimeSpan _shutdownDrainTimeout;
    private readonly Channel<TokenAuditWorkItem> _priorityChannel;
+   private readonly Channel<TokenAuditWorkItem> _failureChannel;
    private readonly Channel<TokenAuditWorkItem> _routineChannel;
    private readonly CancellationTokenSource _shutdownCts = new();
    private readonly TaskCompletionSource _disposeComplete = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -74,6 +75,14 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
             FullMode = BoundedChannelFullMode.Wait
          });
 
+      _failureChannel = Channel.CreateBounded<TokenAuditWorkItem>(
+         new BoundedChannelOptions(_options.MaxQueuedEvents)
+         {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.Wait
+         });
+
       _routineChannel = Channel.CreateBounded<TokenAuditWorkItem>(
          new BoundedChannelOptions(_options.MaxQueuedEvents)
          {
@@ -110,7 +119,7 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
          return;
       }
 
-      var target = IsPriorityTokenEvent(in auditEvent) ? _priorityChannel : _routineChannel;
+      var target = SelectTokenEventChannel(in auditEvent);
 
       if (!target.Writer.TryWrite(new TokenAuditWorkItem(true, auditEvent, default, null)))
       {
@@ -177,11 +186,13 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
       }
 
       var priorityBarrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+      var failureBarrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
       var routineBarrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
       try
       {
          await _priorityChannel.Writer.WriteAsync(new TokenAuditWorkItem(false, default, default, priorityBarrier), ct).ConfigureAwait(false);
+         await _failureChannel.Writer.WriteAsync(new TokenAuditWorkItem(false, default, default, failureBarrier), ct).ConfigureAwait(false);
          await _routineChannel.Writer.WriteAsync(new TokenAuditWorkItem(false, default, default, routineBarrier), ct).ConfigureAwait(false);
       }
       catch (ChannelClosedException)
@@ -191,6 +202,7 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
       }
 
       await priorityBarrier.Task.WaitAsync(ct).ConfigureAwait(false);
+      await failureBarrier.Task.WaitAsync(ct).ConfigureAwait(false);
       await routineBarrier.Task.WaitAsync(ct).ConfigureAwait(false);
    }
 
@@ -200,6 +212,7 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
       if (Interlocked.Exchange(ref _disposed, 1) == 0)
       {
          _priorityChannel.Writer.TryComplete();
+         _failureChannel.Writer.TryComplete();
          _routineChannel.Writer.TryComplete();
 
          try
@@ -260,6 +273,7 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
          try
          {
             _priorityChannel.Writer.TryComplete();
+            _failureChannel.Writer.TryComplete();
             _routineChannel.Writer.TryComplete();
 
             if (!_drainTask.Wait(_shutdownDrainTimeout))
@@ -317,26 +331,56 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
       return true;
    }
 
-   private static bool IsPriorityTokenEvent(in TokenAuditEvent evt)
-      => !evt.Succeeded
-         || evt.Action is TokenAuditAction.ApiKeyRevoked
-            or TokenAuditAction.ApiKeyRotated
-            or TokenAuditAction.TokenRevoked
-            or TokenAuditAction.TotpLockedOut
-            or TokenAuditAction.RecoveryCodeConsumed
-            or TokenAuditAction.PasswordRehashed;
+   private Channel<TokenAuditWorkItem> SelectTokenEventChannel(in TokenAuditEvent evt)
+   {
+      if (IsValidationFailureAction(evt.Action))
+      {
+         return _failureChannel;
+      }
+
+      if (!evt.Succeeded || IsPriorityLifecycleAction(evt.Action))
+      {
+         return _priorityChannel;
+      }
+
+      return _routineChannel;
+   }
+
+   private static bool IsValidationFailureAction(TokenAuditAction action)
+      => action is TokenAuditAction.ApiKeyValidationFailed
+         or TokenAuditAction.JwtValidationFailed
+         or TokenAuditAction.PasetoValidationFailed
+         or TokenAuditAction.ActionTokenValidationFailed
+         or TokenAuditAction.TotpVerificationFailed
+         or TokenAuditAction.RecoveryCodeFailed
+         or TokenAuditAction.PasswordVerificationFailed;
+
+   private static bool IsPriorityLifecycleAction(TokenAuditAction action)
+      => action is TokenAuditAction.ApiKeyCreated
+         or TokenAuditAction.ApiKeyRevoked
+         or TokenAuditAction.ApiKeyRotated
+         or TokenAuditAction.TokenRevoked
+         or TokenAuditAction.ActionTokenConsumed
+         or TokenAuditAction.TotpEnrolled
+         or TokenAuditAction.TotpLockedOut
+         or TokenAuditAction.RecoveryCodesGenerated
+         or TokenAuditAction.RecoveryCodeConsumed
+         or TokenAuditAction.PasswordRehashed;
 
    private async Task DrainLoopAsync()
    {
       var shutdownToken = _shutdownCts.Token;
       var priorityOpen = true;
       var routineOpen = true;
+      var failureOpen = true;
       Task<bool>? waitPriority = null;
       Task<bool>? waitRoutine = null;
+      Task<bool>? waitFailure = null;
+      var pendingWaits = new List<Task>(3);
 
       try
       {
-         while (priorityOpen || routineOpen)
+         while (priorityOpen || routineOpen || failureOpen)
          {
             shutdownToken.ThrowIfCancellationRequested();
 
@@ -354,6 +398,12 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
             {
                processed = true;
                await ProcessItemAsync(rItem, shutdownToken).ConfigureAwait(false);
+            }
+
+            if (failureOpen && _failureChannel.Reader.TryRead(out var fItem))
+            {
+               processed = true;
+               await ProcessItemAsync(fItem, shutdownToken).ConfigureAwait(false);
             }
 
             if (processed)
@@ -381,30 +431,48 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
                waitRoutine = null;
             }
 
-            if (!priorityOpen && !routineOpen)
+            if (waitFailure is { IsCompleted: true })
+            {
+               if (waitFailure.IsCompletedSuccessfully && !waitFailure.Result)
+               {
+                  failureOpen = false;
+               }
+
+               waitFailure = null;
+            }
+
+            if (!priorityOpen && !routineOpen && !failureOpen)
             {
                break;
             }
 
-            if (priorityOpen && routineOpen)
+            pendingWaits.Clear();
+
+            if (priorityOpen)
             {
                waitPriority ??= _priorityChannel.Reader.WaitToReadAsync(shutdownToken).AsTask();
-               waitRoutine ??= _routineChannel.Reader.WaitToReadAsync(shutdownToken).AsTask();
-               await Task.WhenAny(waitPriority, waitRoutine).ConfigureAwait(false);
+               pendingWaits.Add(waitPriority);
             }
-            else if (priorityOpen)
+
+            if (routineOpen)
             {
-               priorityOpen = waitPriority is not null
-                  ? await waitPriority.ConfigureAwait(false)
-                  : await _priorityChannel.Reader.WaitToReadAsync(shutdownToken).ConfigureAwait(false);
-               waitPriority = null;
+               waitRoutine ??= _routineChannel.Reader.WaitToReadAsync(shutdownToken).AsTask();
+               pendingWaits.Add(waitRoutine);
+            }
+
+            if (failureOpen)
+            {
+               waitFailure ??= _failureChannel.Reader.WaitToReadAsync(shutdownToken).AsTask();
+               pendingWaits.Add(waitFailure);
+            }
+
+            if (pendingWaits.Count == 1)
+            {
+               await pendingWaits[0].ConfigureAwait(false);
             }
             else
             {
-               routineOpen = waitRoutine is not null
-                  ? await waitRoutine.ConfigureAwait(false)
-                  : await _routineChannel.Reader.WaitToReadAsync(shutdownToken).ConfigureAwait(false);
-               waitRoutine = null;
+               await Task.WhenAny(pendingWaits).ConfigureAwait(false);
             }
          }
       }
@@ -415,6 +483,7 @@ public sealed class BeskarTokensAuditSink : ITokenAuditSink, IPermissionAuditObs
       finally
       {
          CancelPendingBarriers(_priorityChannel);
+         CancelPendingBarriers(_failureChannel);
          CancelPendingBarriers(_routineChannel);
       }
    }

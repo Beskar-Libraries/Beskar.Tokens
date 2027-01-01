@@ -14,7 +14,10 @@ namespace Beskar.Permissions.EntityFrameworkCore.Stores;
 /// </summary>
 /// <typeparam name="TMask">The compiled permission mask type.</typeparam>
 /// <typeparam name="TDbContext">The EF Core <see cref="DbContext"/> hosting <see cref="PermissionOverrideEntity"/>.</typeparam>
-public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : ISubjectPermissionOverrideStore<TMask>
+public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> :
+   ISubjectPermissionOverrideStore<TMask>,
+   IPermissionGroupDeletionHandler,
+   IEfCoreOverrideRevisionTarget
    where TMask : struct, IPermissionMask<TMask>
    where TDbContext : DbContext
 {
@@ -23,6 +26,7 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
    private const int SqlInClauseBatchSize = 500;
 
    private readonly IDbContextFactory<TDbContext> _contextFactory;
+   private readonly EfCorePermissionsFactoryCoordinator _coordinator;
    private readonly string _permissionSet;
    private readonly TimeProvider _timeProvider;
    private long _revision;
@@ -50,8 +54,10 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
       ValidateIdentifier(resolvedPermissionSet, nameof(permissionSetName));
 
       _contextFactory = contextFactory;
+      _coordinator = EfCorePermissionsFactoryCoordinator.ForFactory(contextFactory);
       _permissionSet = resolvedPermissionSet;
       _timeProvider = timeProvider ?? TimeProvider.System;
+      _coordinator.RegisterRevisionTarget(this);
    }
 
    /// <summary>Gets the logical permission set key stored in <see cref="PermissionOverrideEntity.PermissionSet"/>.</summary>
@@ -99,6 +105,87 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
       PermissionScope scope = default,
       CancellationToken ct = default)
       => RemoveOverrideCoreAsync(PermissionPrincipalKind.Group, groupId, tenantId, scope, ct);
+
+   /// <inheritdoc />
+   public async ValueTask<int> RemoveAllGroupOverridesAsync(
+      string groupId,
+      string? tenantId = null,
+      CancellationToken ct = default)
+   {
+      var tenantKey = NormalizeTenant(tenantId);
+
+      if (string.IsNullOrWhiteSpace(groupId) || PermissionEntityKeyHash.HasUnpairedSurrogates(groupId.AsSpan()))
+      {
+         return 0;
+      }
+
+      await _coordinator.EnterGroupOverrideGateAsync(ct).ConfigureAwait(false);
+
+      try
+      {
+         for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
+         {
+            await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            var set = db.Set<PermissionOverrideEntity>();
+            var candidates = await set
+               .Where(o => o.PermissionSet == _permissionSet
+                  && o.TenantId == tenantKey
+                  && o.PrincipalKind == (byte)PermissionPrincipalKind.Group
+                  && o.PrincipalId == groupId)
+               .ToListAsync(ct)
+               .ConfigureAwait(false);
+
+            var removedCount = 0;
+
+            for (var i = 0; i < candidates.Count; i++)
+            {
+               var row = candidates[i];
+
+               if (string.Equals(row.PermissionSet, _permissionSet, StringComparison.Ordinal)
+                  && string.Equals(row.TenantId, tenantKey, StringComparison.Ordinal)
+                  && string.Equals(row.PrincipalId, groupId, StringComparison.Ordinal))
+               {
+                  set.Remove(row);
+                  removedCount++;
+               }
+            }
+
+            if (removedCount == 0)
+            {
+               return 0;
+            }
+
+            try
+            {
+               await db.SaveChangesAsync(ct).ConfigureAwait(false);
+               Interlocked.Increment(ref _revision);
+               return removedCount;
+            }
+            catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
+            {
+               continue;
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+               return 0;
+            }
+         }
+
+         return 0;
+      }
+      finally
+      {
+         _coordinator.ExitGroupOverrideGate();
+      }
+   }
+
+   /// <inheritdoc />
+   ValueTask<int> IPermissionGroupDeletionHandler.OnGroupDeletedAsync(string groupId, string? tenantId, CancellationToken ct)
+      => RemoveAllGroupOverridesAsync(groupId, tenantId, ct);
+
+   /// <inheritdoc />
+   void IEfCoreOverrideRevisionTarget.NotifyExternalMutation()
+      => Interlocked.Increment(ref _revision);
 
    /// <inheritdoc />
    public async ValueTask<PermissionOverrideResolution<TMask>> ResolveOverridesAsync(
@@ -246,74 +333,90 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
       var denyCompact = isClearing ? string.Empty : ValidatePersistedMask(explicitDenies, nameof(explicitDenies));
       long? expTicks = expiresAtUtc?.UtcTicks;
       var keyHash = PermissionEntityKeyHash.ForOverride(_permissionSet, tenantKey, kindByte, principalId, scopeKey);
+      var lockGroupGate = kind == PermissionPrincipalKind.Group;
 
-      for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
+      if (lockGroupGate)
       {
-         await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-         var set = db.Set<PermissionOverrideEntity>();
-         var existing = await set.FindAsync([keyHash], ct).ConfigureAwait(false);
+         await _coordinator.EnterGroupOverrideGateAsync(ct).ConfigureAwait(false);
+      }
 
-         if (isClearing)
+      try
+      {
+         for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
          {
-            if (existing is not null)
-            {
-               EnsureOverrideEntityMatches(existing, _permissionSet, tenantKey, kindByte, principalId, scopeKey);
-               set.Remove(existing);
+            await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            var set = db.Set<PermissionOverrideEntity>();
+            var existing = await set.FindAsync([keyHash], ct).ConfigureAwait(false);
 
-               try
+            if (isClearing)
+            {
+               if (existing is not null)
                {
-                  await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                  EnsureOverrideEntityMatches(existing, _permissionSet, tenantKey, kindByte, principalId, scopeKey);
+                  set.Remove(existing);
+
+                  try
+                  {
+                     await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                  }
+                  catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
+                  {
+                     continue;
+                  }
+                  catch (DbUpdateConcurrencyException)
+                  {
+                     // ignored
+                  }
                }
-               catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
-               {
-                  continue;
-               }
-               catch (DbUpdateConcurrencyException)
-               {
-                  // ignored
-               }
+
+               Interlocked.Increment(ref _revision);
+               return;
             }
 
-            Interlocked.Increment(ref _revision);
-            return;
-         }
-
-         if (existing is null)
-         {
-            set.Add(new PermissionOverrideEntity
+            if (existing is null)
             {
-               KeyHash = keyHash,
-               PermissionSet = _permissionSet,
-               TenantId = tenantKey,
-               PrincipalKind = kindByte,
-               PrincipalId = principalId,
-               ScopeKey = scopeKey,
-               AllowMaskCompact = allowCompact,
-               DenyMaskCompact = denyCompact,
-               Reason = reason,
-               UpdatedAtUtcTicks = now.UtcTicks,
-               ExpiresAtUtcTicks = expTicks
-            });
-         }
-         else
-         {
-            EnsureOverrideEntityMatches(existing, _permissionSet, tenantKey, kindByte, principalId, scopeKey);
-            existing.AllowMaskCompact = allowCompact;
-            existing.DenyMaskCompact = denyCompact;
-            existing.Reason = reason;
-            existing.UpdatedAtUtcTicks = now.UtcTicks;
-            existing.ExpiresAtUtcTicks = expTicks;
-         }
+               set.Add(new PermissionOverrideEntity
+               {
+                  KeyHash = keyHash,
+                  PermissionSet = _permissionSet,
+                  TenantId = tenantKey,
+                  PrincipalKind = kindByte,
+                  PrincipalId = principalId,
+                  ScopeKey = scopeKey,
+                  AllowMaskCompact = allowCompact,
+                  DenyMaskCompact = denyCompact,
+                  Reason = reason,
+                  UpdatedAtUtcTicks = now.UtcTicks,
+                  ExpiresAtUtcTicks = expTicks
+               });
+            }
+            else
+            {
+               EnsureOverrideEntityMatches(existing, _permissionSet, tenantKey, kindByte, principalId, scopeKey);
+               existing.AllowMaskCompact = allowCompact;
+               existing.DenyMaskCompact = denyCompact;
+               existing.Reason = reason;
+               existing.UpdatedAtUtcTicks = now.UtcTicks;
+               existing.ExpiresAtUtcTicks = expTicks;
+            }
 
-         try
-         {
-            await db.SaveChangesAsync(ct).ConfigureAwait(false);
-            Interlocked.Increment(ref _revision);
-            return;
+            try
+            {
+               await db.SaveChangesAsync(ct).ConfigureAwait(false);
+               Interlocked.Increment(ref _revision);
+               return;
+            }
+            catch (DbUpdateException) when (attempt < MaxUpsertConflictRetries - 1)
+            {
+               continue;
+            }
          }
-         catch (DbUpdateException) when (attempt < MaxUpsertConflictRetries - 1)
+      }
+      finally
+      {
+         if (lockGroupGate)
          {
-            continue;
+            _coordinator.ExitGroupOverrideGate();
          }
       }
    }
@@ -335,38 +438,54 @@ public sealed class EfCoreSubjectPermissionOverrideStore<TMask, TDbContext> : IS
       var scopeKey = scope.Value;
       var kindByte = (byte)kind;
       var keyHash = PermissionEntityKeyHash.ForOverride(_permissionSet, tenantKey, kindByte, principalId, scopeKey);
+      var lockGroupGate = kind == PermissionPrincipalKind.Group;
 
-      for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
+      if (lockGroupGate)
       {
-         await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-         var set = db.Set<PermissionOverrideEntity>();
-         var existing = await set.FindAsync([keyHash], ct).ConfigureAwait(false);
-
-         if (existing is null)
-         {
-            return false;
-         }
-
-         EnsureOverrideEntityMatches(existing, _permissionSet, tenantKey, kindByte, principalId, scopeKey);
-         set.Remove(existing);
-
-         try
-         {
-            await db.SaveChangesAsync(ct).ConfigureAwait(false);
-            Interlocked.Increment(ref _revision);
-            return true;
-         }
-         catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
-         {
-            continue;
-         }
-         catch (DbUpdateConcurrencyException)
-         {
-            return false;
-         }
+         await _coordinator.EnterGroupOverrideGateAsync(ct).ConfigureAwait(false);
       }
 
-      return false;
+      try
+      {
+         for (var attempt = 0; attempt < MaxUpsertConflictRetries; attempt++)
+         {
+            await using var db = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            var set = db.Set<PermissionOverrideEntity>();
+            var existing = await set.FindAsync([keyHash], ct).ConfigureAwait(false);
+
+            if (existing is null)
+            {
+               return false;
+            }
+
+            EnsureOverrideEntityMatches(existing, _permissionSet, tenantKey, kindByte, principalId, scopeKey);
+            set.Remove(existing);
+
+            try
+            {
+               await db.SaveChangesAsync(ct).ConfigureAwait(false);
+               Interlocked.Increment(ref _revision);
+               return true;
+            }
+            catch (DbUpdateConcurrencyException) when (attempt < MaxUpsertConflictRetries - 1)
+            {
+               continue;
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+               return false;
+            }
+         }
+
+         return false;
+      }
+      finally
+      {
+         if (lockGroupGate)
+         {
+            _coordinator.ExitGroupOverrideGate();
+         }
+      }
    }
 
    private static string ValidatePersistedMask(TMask mask, string paramName)

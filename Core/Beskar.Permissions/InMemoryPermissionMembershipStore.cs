@@ -17,13 +17,75 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
    private readonly Lock _gate = new();
    private readonly TimeProvider _timeProvider;
    private readonly Dictionary<string, TenantMembershipState> _tenants = new(StringComparer.Ordinal);
+   private readonly List<IPermissionGroupDeletionHandler> _strongDeletionHandlers = [];
+   private readonly List<WeakReference<IPermissionGroupDeletionHandler>> _weakDeletionHandlers = [];
    private int _timedEntryCount;
    private int _nextPruneThreshold = MinPruneThreshold;
 
    /// <summary>Initializes a new <see cref="InMemoryPermissionMembershipStore"/>.</summary>
-   public InMemoryPermissionMembershipStore(TimeProvider? timeProvider = null)
+   public InMemoryPermissionMembershipStore(
+      TimeProvider? timeProvider = null,
+      IEnumerable<IPermissionGroupDeletionHandler>? groupDeletionHandlers = null)
    {
       _timeProvider = timeProvider ?? TimeProvider.System;
+
+      if (groupDeletionHandlers is not null)
+      {
+         foreach (var handler in groupDeletionHandlers)
+         {
+            if (handler is not null)
+            {
+               RegisterGroupDeletionHandler(handler);
+            }
+         }
+      }
+   }
+
+   /// <summary>Registers a cleanup handler invoked whenever <see cref="DeleteGroupAsync"/> deletes a group.</summary>
+   public void RegisterGroupDeletionHandler(IPermissionGroupDeletionHandler handler)
+   {
+      ArgumentNullException.ThrowIfNull(handler);
+
+      lock (_gate)
+      {
+         for (var i = 0; i < _strongDeletionHandlers.Count; i++)
+         {
+            if (ReferenceEquals(_strongDeletionHandlers[i], handler))
+            {
+               return;
+            }
+         }
+
+         _strongDeletionHandlers.Add(handler);
+      }
+   }
+
+   internal void RegisterWeakGroupDeletionHandler(IPermissionGroupDeletionHandler handler)
+   {
+      lock (_gate)
+      {
+         for (var i = 0; i < _strongDeletionHandlers.Count; i++)
+         {
+            if (ReferenceEquals(_strongDeletionHandlers[i], handler))
+            {
+               return;
+            }
+         }
+
+         for (var i = _weakDeletionHandlers.Count - 1; i >= 0; i--)
+         {
+            if (!_weakDeletionHandlers[i].TryGetTarget(out var target))
+            {
+               _weakDeletionHandlers.RemoveAt(i);
+            }
+            else if (ReferenceEquals(target, handler))
+            {
+               return;
+            }
+         }
+
+         _weakDeletionHandlers.Add(new WeakReference<IPermissionGroupDeletionHandler>(handler));
+      }
    }
 
    /// <inheritdoc />
@@ -137,85 +199,148 @@ public sealed class InMemoryPermissionMembershipStore : IPermissionMembershipSto
    }
 
    /// <inheritdoc />
-   public ValueTask<bool> DeleteGroupAsync(string groupId, string? tenantId = null, CancellationToken ct = default)
+   public async ValueTask<bool> DeleteGroupAsync(string groupId, string? tenantId = null, CancellationToken ct = default)
    {
       ct.ThrowIfCancellationRequested();
 
       if (string.IsNullOrWhiteSpace(groupId))
       {
-         return ValueTask.FromResult(false);
+         return false;
       }
 
       var tenantKey = NormalizeTenant(tenantId);
+      bool removed;
+      List<IPermissionGroupDeletionHandler>? handlersToNotify;
 
       lock (_gate)
       {
-         if (!_tenants.TryGetValue(tenantKey, out var tenant))
+         removed = RemoveGroupStateLocked(tenantKey, groupId);
+         handlersToNotify = SnapshotLiveDeletionHandlersLocked();
+      }
+
+      if (handlersToNotify is not null)
+      {
+         for (var i = 0; i < handlersToNotify.Count; i++)
          {
-            return ValueTask.FromResult(false);
-         }
-
-         var removed = tenant.Groups.Remove(groupId, out var removedGroup);
-
-         if (removed && removedGroup?.ParentGroupId is not null)
-         {
-            RemoveChildLinkLocked(tenant, removedGroup.ParentGroupId, groupId);
-         }
-
-         if (tenant.ChildrenByParent.Remove(groupId, out var children))
-         {
-            removed = true;
-
-            foreach (var childId in children)
+            if (await handlersToNotify[i].OnGroupDeletedAsync(groupId, tenantId, ct).ConfigureAwait(false) > 0)
             {
-               if (tenant.Groups.TryGetValue(childId, out var childEntry))
-               {
-                  tenant.Groups[childId] = childEntry with { ParentGroupId = null };
-               }
+               removed = true;
             }
          }
+      }
 
-         if (tenant.GroupMembers.Remove(groupId, out var memberSubjects))
+      return removed;
+   }
+
+   private bool RemoveGroupStateLocked(string tenantKey, string groupId)
+   {
+      if (!_tenants.TryGetValue(tenantKey, out var tenant))
+      {
+         return false;
+      }
+
+      var removed = tenant.Groups.Remove(groupId, out var removedGroup);
+
+      if (removed && removedGroup?.ParentGroupId is not null)
+      {
+         RemoveChildLinkLocked(tenant, removedGroup.ParentGroupId, groupId);
+      }
+
+      if (tenant.ChildrenByParent.Remove(groupId, out var children))
+      {
+         removed = true;
+
+         foreach (var childId in children)
          {
-            removed = true;
-
-            foreach (var subjectId in memberSubjects)
+            if (tenant.Groups.TryGetValue(childId, out var childEntry))
             {
-               if (tenant.SubjectGroups.TryGetValue(subjectId, out var subjectGroups))
-               {
-                  if (subjectGroups.Remove(groupId, out var exp) && exp.HasValue)
-                  {
-                     _timedEntryCount--;
-                  }
-
-                  if (subjectGroups.Count == 0)
-                  {
-                     tenant.SubjectGroups.Remove(subjectId);
-                  }
-               }
+               tenant.Groups[childId] = childEntry with { ParentGroupId = null };
             }
          }
+      }
 
-         if (tenant.RoleAssignmentsByPrincipal.Remove(new PrincipalKey(PermissionPrincipalKind.Group, groupId), out var groupRoles))
+      if (tenant.GroupMembers.Remove(groupId, out var memberSubjects))
+      {
+         removed = true;
+
+         foreach (var subjectId in memberSubjects)
          {
-            removed = true;
-
-            foreach (var roleEntry in groupRoles.Values)
+            if (tenant.SubjectGroups.TryGetValue(subjectId, out var subjectGroups))
             {
-               if (roleEntry.ExpiresAtUtc.HasValue)
+               if (subjectGroups.Remove(groupId, out var exp) && exp.HasValue)
                {
                   _timedEntryCount--;
                }
+
+               if (subjectGroups.Count == 0)
+               {
+                  tenant.SubjectGroups.Remove(subjectId);
+               }
+            }
+         }
+      }
+
+      if (tenant.RoleAssignmentsByPrincipal.Remove(new PrincipalKey(PermissionPrincipalKind.Group, groupId), out var groupRoles))
+      {
+         removed = true;
+
+         foreach (var roleEntry in groupRoles.Values)
+         {
+            if (roleEntry.ExpiresAtUtc.HasValue)
+            {
+               _timedEntryCount--;
+            }
+         }
+      }
+
+      if (tenant.IsEmpty)
+      {
+         _tenants.Remove(tenantKey);
+      }
+
+      return removed;
+   }
+
+   private List<IPermissionGroupDeletionHandler>? SnapshotLiveDeletionHandlersLocked()
+   {
+      List<IPermissionGroupDeletionHandler>? list = null;
+
+      for (var i = 0; i < _strongDeletionHandlers.Count; i++)
+      {
+         list ??= new List<IPermissionGroupDeletionHandler>(_strongDeletionHandlers.Count + _weakDeletionHandlers.Count);
+         list.Add(_strongDeletionHandlers[i]);
+      }
+
+      for (var i = _weakDeletionHandlers.Count - 1; i >= 0; i--)
+      {
+         if (!_weakDeletionHandlers[i].TryGetTarget(out var target))
+         {
+            _weakDeletionHandlers.RemoveAt(i);
+            continue;
+         }
+
+         var duplicate = false;
+
+         if (list is not null)
+         {
+            for (var j = 0; j < list.Count; j++)
+            {
+               if (ReferenceEquals(list[j], target))
+               {
+                  duplicate = true;
+                  break;
+               }
             }
          }
 
-         if (tenant.IsEmpty)
+         if (!duplicate)
          {
-            _tenants.Remove(tenantKey);
+            list ??= new List<IPermissionGroupDeletionHandler>(2);
+            list.Add(target);
          }
-
-         return ValueTask.FromResult(removed);
       }
+
+      return list;
    }
 
    /// <inheritdoc />

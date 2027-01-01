@@ -1,4 +1,5 @@
 using Beskar.Permissions.Contracts.Interfaces;
+using Beskar.Permissions.DependencyInjection;
 using Beskar.Permissions.EntityFrameworkCore.Stores;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -27,7 +28,8 @@ public static class PermissionsEfCoreServiceCollectionExtensions
          services.Replace(ServiceDescriptor.Singleton<EfCorePermissionMembershipStore<TDbContext>>(static sp =>
             new EfCorePermissionMembershipStore<TDbContext>(
                sp.GetRequiredService<IDbContextFactory<TDbContext>>(),
-               sp.GetService<TimeProvider>())));
+               sp.GetService<TimeProvider>(),
+               sp.GetServices<IPermissionGroupDeletionHandler>())));
          services.Replace(ServiceDescriptor.Singleton<IPermissionMembershipStore>(static sp =>
             sp.GetRequiredService<EfCorePermissionMembershipStore<TDbContext>>()));
          services.Replace(ServiceDescriptor.Singleton<EfCoreMfaElevationStore<TDbContext>>(static sp =>
@@ -73,6 +75,7 @@ public static class PermissionsEfCoreServiceCollectionExtensions
                sp.GetService<TimeProvider>())));
          services.Replace(ServiceDescriptor.Singleton<ISubjectPermissionOverrideStore<TMask>>(static sp =>
             sp.GetRequiredService<EfCoreSubjectPermissionOverrideStore<TMask, TDbContext>>()));
+         services.RegisterPermissionGroupDeletionHandler<TMask>();
 
          services.Replace(ServiceDescriptor.Singleton<PermissionPolicyEngine<TMask>>(sp =>
             new PermissionPolicyEngine<TMask>(

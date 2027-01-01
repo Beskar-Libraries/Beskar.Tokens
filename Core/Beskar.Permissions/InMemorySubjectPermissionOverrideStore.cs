@@ -10,7 +10,7 @@ namespace Beskar.Permissions;
 /// per-subject and per-group runtime permission bitmask grants and explicit denies across scopes with optional JIT expiration.
 /// </summary>
 /// <typeparam name="TMask">The compiled permission mask type.</typeparam>
-public sealed class InMemorySubjectPermissionOverrideStore<TMask> : ISubjectPermissionOverrideStore<TMask>
+public sealed class InMemorySubjectPermissionOverrideStore<TMask> : ISubjectPermissionOverrideStore<TMask>, IPermissionGroupDeletionHandler
    where TMask : struct, IPermissionMask<TMask>
 {
    private const int MinPruneThreshold = 64;
@@ -70,6 +70,68 @@ public sealed class InMemorySubjectPermissionOverrideStore<TMask> : ISubjectPerm
       PermissionScope scope = default,
       CancellationToken ct = default)
       => RemoveOverrideCore(PermissionPrincipalKind.Group, groupId, tenantId, scope, ct);
+
+   /// <inheritdoc />
+   public ValueTask<int> RemoveAllGroupOverridesAsync(
+      string groupId,
+      string? tenantId = null,
+      CancellationToken ct = default)
+   {
+      ct.ThrowIfCancellationRequested();
+
+      if (string.IsNullOrWhiteSpace(groupId))
+      {
+         return ValueTask.FromResult(0);
+      }
+
+      var tenantKey = NormalizeTenant(tenantId);
+      var removedCount = 0;
+
+      lock (_gate)
+      {
+         List<OverrideKey>? toRemove = null;
+
+         foreach (var pair in _entries)
+         {
+            var key = pair.Key;
+
+            if (key.Kind == PermissionPrincipalKind.Group
+               && string.Equals(key.TenantKey, tenantKey, StringComparison.Ordinal)
+               && string.Equals(key.PrincipalId, groupId, StringComparison.Ordinal))
+            {
+               toRemove ??= new List<OverrideKey>(4);
+               toRemove.Add(key);
+            }
+         }
+
+         if (toRemove is not null)
+         {
+            for (var i = 0; i < toRemove.Count; i++)
+            {
+               if (_entries.Remove(toRemove[i], out var removedEntry))
+               {
+                  removedCount++;
+
+                  if (removedEntry.ExpiresAtUtc.HasValue)
+                  {
+                     _timedEntryCount--;
+                  }
+               }
+            }
+         }
+      }
+
+      if (removedCount > 0)
+      {
+         Interlocked.Increment(ref _revision);
+      }
+
+      return ValueTask.FromResult(removedCount);
+   }
+
+   /// <inheritdoc />
+   ValueTask<int> IPermissionGroupDeletionHandler.OnGroupDeletedAsync(string groupId, string? tenantId, CancellationToken ct)
+      => RemoveAllGroupOverridesAsync(groupId, tenantId, ct);
 
    /// <inheritdoc />
    public ValueTask<PermissionOverrideResolution<TMask>> ResolveOverridesAsync(

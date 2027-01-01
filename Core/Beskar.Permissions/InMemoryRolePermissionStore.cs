@@ -34,7 +34,7 @@ public sealed class InMemoryRolePermissionStore<TMask> : IRolePermissionStore<TM
    /// <inheritdoc />
    public bool TryGetRoleMask(ReadOnlySpan<char> roleName, out TMask mask, string? tenantId = null)
    {
-      if (TryGetRoleEntry(roleName, tenantId, out var entry))
+      if (TryGetRoleEntry(roleName, tenantId, useDirectCatalogMask: false, out var entry))
       {
          mask = entry.AllowMask;
          return true;
@@ -47,7 +47,7 @@ public sealed class InMemoryRolePermissionStore<TMask> : IRolePermissionStore<TM
    /// <inheritdoc />
    public bool TryGetRoleDenyMask(ReadOnlySpan<char> roleName, out TMask denyMask, string? tenantId = null)
    {
-      if (TryGetRoleEntry(roleName, tenantId, out var entry))
+      if (TryGetRoleEntry(roleName, tenantId, useDirectCatalogMask: false, out var entry))
       {
          denyMask = entry.DenyMask;
          return true;
@@ -61,7 +61,8 @@ public sealed class InMemoryRolePermissionStore<TMask> : IRolePermissionStore<TM
    public TMask ResolveRoles(ReadOnlySpan<string> roleNames, string? tenantId = null)
    {
       ResolveRolesWithDenies(roleNames, out var granted, out var explicitDenyMask, tenantId);
-      return granted.Except(explicitDenyMask);
+      var unDeniedDirect = granted.Except(explicitDenyMask);
+      return _catalog.ExpandImplications(unDeniedDirect).Except(explicitDenyMask);
    }
 
    /// <inheritdoc />
@@ -78,7 +79,7 @@ public sealed class InMemoryRolePermissionStore<TMask> : IRolePermissionStore<TM
       {
          var roleName = roleNames[i];
 
-         if (!string.IsNullOrEmpty(roleName) && TryGetRoleEntry(roleName.AsSpan(), tenantId, out var entry))
+         if (!string.IsNullOrEmpty(roleName) && TryGetRoleEntry(roleName.AsSpan(), tenantId, useDirectCatalogMask: true, out var entry))
          {
             combinedGrants = combinedGrants.Union(entry.AllowMask);
             combinedDenies = combinedDenies.Union(entry.DenyMask);
@@ -171,7 +172,7 @@ public sealed class InMemoryRolePermissionStore<TMask> : IRolePermissionStore<TM
       return removed;
    }
 
-   private bool TryGetRoleEntry(ReadOnlySpan<char> roleName, string? tenantId, out RoleEntry entry)
+   private bool TryGetRoleEntry(ReadOnlySpan<char> roleName, string? tenantId, bool useDirectCatalogMask, out RoleEntry entry)
    {
       var trimmedRole = roleName.Trim();
 
@@ -203,7 +204,11 @@ public sealed class InMemoryRolePermissionStore<TMask> : IRolePermissionStore<TM
          }
       }
 
-      if (_catalog.TryGetRoleMask(trimmedRole, out var allowMask))
+      var foundCatalogRole = useDirectCatalogMask
+         ? _catalog.TryGetRoleDirectMask(trimmedRole, out var allowMask)
+         : _catalog.TryGetRoleMask(trimmedRole, out allowMask);
+
+      if (foundCatalogRole)
       {
          _catalog.TryGetRoleDenyMask(trimmedRole, out var denyMask);
          entry = new RoleEntry(allowMask, denyMask);

@@ -24,7 +24,11 @@ public sealed class ActionTokenService : IActionTokenService
    private const int MaxSymmetricKeyBytes = 128;
    private const int AesGcmNonceLength = 12;
    private const int AesGcmTagLength = 16;
+   private const int AeadV2SaltLength = 24;
    private const int HmacLength = 32;
+   private const byte WireModeSigned = 1;
+   private const byte WireModeEncryptedV1 = 2;
+   private const byte WireModeEncryptedV2 = 3;
 
    private readonly ISymmetricTokenKeyProvider _keyProvider;
    private readonly IOneTimeTokenConsumptionStore _consumptionStore;
@@ -170,8 +174,8 @@ public sealed class ActionTokenService : IActionTokenService
             return new(TokenError.InvalidArgument("Action token KeyId must be 1..128 characters and cannot contain '.', whitespace, or control characters."));
          }
 
-         var modeChar = request.EncryptPayload ? 'e' : 's';
-         var headerSegment = string.Create(CultureInfo.InvariantCulture, $"{_options.Prefix}.{modeChar}.{keyId}");
+         var modeSegment = request.EncryptPayload ? "e2" : "s";
+         var headerSegment = string.Create(CultureInfo.InvariantCulture, $"{_options.Prefix}.{modeSegment}.{keyId}");
          var headerByteCount = Encoding.UTF8.GetByteCount(headerSegment);
          using var headerOwner = SpanOwner<byte>.Allocate(headerByteCount);
          var headerUtf8 = headerOwner.Span;
@@ -192,30 +196,32 @@ public sealed class ActionTokenService : IActionTokenService
 
          if (request.EncryptPayload)
          {
-            DeriveSubkey(masterKeyBuf[..masterKeyLen], "bsk-action-aead-v1"u8, headerUtf8, derivedKey);
-
-            Span<byte> nonce = stackalloc byte[AesGcmNonceLength];
+            Span<byte> salt = stackalloc byte[AeadV2SaltLength];
+            Span<byte> keyAndNonce = stackalloc byte[32 + AesGcmNonceLength];
             Span<byte> tag = stackalloc byte[AesGcmTagLength];
-            RandomNumberGenerator.Fill(nonce);
 
-            var rawLen = AesGcmNonceLength + payloadUtf8.Length + AesGcmTagLength;
+            var rawLen = AeadV2SaltLength + payloadUtf8.Length + AesGcmTagLength;
             using var rawOwner = SpanOwner<byte>.Allocate(rawLen);
             var raw = rawOwner.Span;
 
             try
             {
-               nonce.CopyTo(raw);
-               var cipherSlice = raw.Slice(AesGcmNonceLength, payloadUtf8.Length);
+               RandomNumberGenerator.Fill(salt);
+               DeriveSaltedSubkey(masterKeyBuf[..masterKeyLen], "bsk-action-aead-v2"u8, headerUtf8, salt, keyAndNonce);
 
-               using var aesGcm = new AesGcm(derivedKey, AesGcmTagLength);
-               aesGcm.Encrypt(nonce, payloadUtf8, cipherSlice, tag, associatedData: headerUtf8);
-               tag.CopyTo(raw[(AesGcmNonceLength + payloadUtf8.Length)..]);
+               salt.CopyTo(raw);
+               var cipherSlice = raw.Slice(AeadV2SaltLength, payloadUtf8.Length);
+
+               using var aesGcm = new AesGcm(keyAndNonce[..32], AesGcmTagLength);
+               aesGcm.Encrypt(keyAndNonce[32..], payloadUtf8, cipherSlice, tag, associatedData: headerUtf8);
+               tag.CopyTo(raw[(AeadV2SaltLength + payloadUtf8.Length)..]);
 
                tokenString = BuildWireToken(headerSegment, raw, mac: default);
             }
             finally
             {
-               CryptographicOperations.ZeroMemory(nonce);
+               CryptographicOperations.ZeroMemory(salt);
+               CryptographicOperations.ZeroMemory(keyAndNonce);
                CryptographicOperations.ZeroMemory(tag);
                CryptographicOperations.ZeroMemory(raw);
             }
@@ -301,13 +307,13 @@ public sealed class ActionTokenService : IActionTokenService
          return new(err);
       }
 
-      if (!TrySplitActionToken(token, out var modeChar, out var keyIdSpan, out var headerSpan, out var bodySegment, out var macSegment, out var splitError))
+      if (!TrySplitActionToken(token, out var wireMode, out var keyIdSpan, out var headerSpan, out var bodySegment, out var macSegment, out var splitError))
       {
          EmitAudit(now, TokenAuditAction.ActionTokenValidationFailed, null, null, null, null, succeeded: false, splitError.Code, splitError.Message);
          return new(splitError);
       }
 
-      var isEncrypted = modeChar == 'e';
+      var isEncrypted = wireMode is WireModeEncryptedV1 or WireModeEncryptedV2;
 
       if (request.RequireEncrypted && !isEncrypted)
       {
@@ -362,7 +368,50 @@ public sealed class ActionTokenService : IActionTokenService
                return new(err);
             }
 
-            if (isEncrypted)
+            if (wireMode == WireModeEncryptedV2)
+            {
+               if (bodyBytes.Length <= AeadV2SaltLength + AesGcmTagLength)
+               {
+                  var err = TokenError.Malformed("Encrypted action token payload is truncated.");
+                  EmitAudit(now, TokenAuditAction.ActionTokenValidationFailed, null, null, null, keyId, succeeded: false, err.Code, err.Message);
+                  return new(err);
+               }
+
+               var plainLen = bodyBytes.Length - AeadV2SaltLength - AesGcmTagLength;
+               var salt = bodyBytes[..AeadV2SaltLength];
+               var cipher = bodyBytes.Slice(AeadV2SaltLength, plainLen);
+               var tag = bodyBytes[(AeadV2SaltLength + plainLen)..];
+
+               Span<byte> keyAndNonce = stackalloc byte[32 + AesGcmNonceLength];
+               using var plainOwner = SpanOwner<byte>.Allocate(plainLen);
+               var plain = plainOwner.Span;
+
+               try
+               {
+                  DeriveSaltedSubkey(masterKeyBuf[..masterKeyLen], "bsk-action-aead-v2"u8, headerUtf8, salt, keyAndNonce);
+                  using var aesGcm = new AesGcm(keyAndNonce[..32], AesGcmTagLength);
+
+                  try
+                  {
+                     aesGcm.Decrypt(keyAndNonce[32..], cipher, tag, plain, associatedData: headerUtf8);
+                  }
+                  catch (CryptographicException)
+                  {
+                     var err = TokenError.InvalidSignature("Encrypted action token authentication tag failed.");
+                     EmitAudit(now, TokenAuditAction.ActionTokenValidationFailed, null, null, null, keyId, succeeded: false, err.Code, err.Message);
+                     return new(err);
+                  }
+
+                  return ValidatePayloadAndConsume(plain, masterKeyBuf[..masterKeyLen], headerUtf8, isEncrypted: true, keyId, request, now);
+               }
+               finally
+               {
+                  CryptographicOperations.ZeroMemory(keyAndNonce);
+                  CryptographicOperations.ZeroMemory(plain);
+               }
+            }
+
+            if (wireMode == WireModeEncryptedV1)
             {
                if (bodyBytes.Length <= AesGcmNonceLength + AesGcmTagLength)
                {
@@ -717,6 +766,15 @@ public sealed class ActionTokenService : IActionTokenService
          return new(err);
       }
 
+      var postRevNow = _timeProvider.GetUtcNow();
+
+      if (postRevNow >= expiresAt)
+      {
+         var err = TokenError.Expired("Action token has expired.");
+         EmitAudit(postRevNow, TokenAuditAction.ActionTokenValidationFailed, subjectId, tenantId, tokenId, keyId, succeeded: false, err.Code, err.Message);
+         return new(err);
+      }
+
       if (request.Consume)
       {
          if (!_consumptionStore.TryConsume(tokenId, maxUses, expiresAt))
@@ -763,14 +821,14 @@ public sealed class ActionTokenService : IActionTokenService
 
    private bool TrySplitActionToken(
       ReadOnlySpan<char> token,
-      out char modeChar,
+      out byte wireMode,
       out ReadOnlySpan<char> keyId,
       out ReadOnlySpan<char> headerSpan,
       out ReadOnlySpan<char> bodySegment,
       out ReadOnlySpan<char> macSegment,
       out TokenError error)
    {
-      modeChar = '\0';
+      wireMode = 0;
       keyId = default;
       headerSpan = default;
       bodySegment = default;
@@ -785,15 +843,36 @@ public sealed class ActionTokenService : IActionTokenService
          return false;
       }
 
-      modeChar = token[prefix.Length + 1];
+      var afterPrefix = token[(prefix.Length + 1)..];
+      var modeDot = afterPrefix.IndexOf('.');
 
-      if ((modeChar != 'e' && modeChar != 's') || token[prefix.Length + 2] != '.')
+      if (modeDot <= 0)
       {
          error = TokenError.Malformed("Action token mode segment is invalid.");
          return false;
       }
 
-      var afterMode = token[(prefix.Length + 3)..];
+      var modeSpan = afterPrefix[..modeDot];
+
+      if (modeSpan.Equals("e2".AsSpan(), StringComparison.Ordinal))
+      {
+         wireMode = WireModeEncryptedV2;
+      }
+      else if (modeSpan.Equals("e".AsSpan(), StringComparison.Ordinal))
+      {
+         wireMode = WireModeEncryptedV1;
+      }
+      else if (modeSpan.Equals("s".AsSpan(), StringComparison.Ordinal))
+      {
+         wireMode = WireModeSigned;
+      }
+      else
+      {
+         error = TokenError.Malformed("Action token mode segment is invalid.");
+         return false;
+      }
+
+      var afterMode = afterPrefix[(modeDot + 1)..];
       var keyDot = afterMode.IndexOf('.');
 
       if (keyDot <= 0)
@@ -810,11 +889,11 @@ public sealed class ActionTokenService : IActionTokenService
          return false;
       }
 
-      var headerEnd = prefix.Length + 3 + keyDot;
+      var headerEnd = prefix.Length + 1 + modeDot + 1 + keyDot;
       headerSpan = token[..headerEnd];
       var rest = token[(headerEnd + 1)..];
 
-      if (modeChar == 'e')
+      if (wireMode is WireModeEncryptedV1 or WireModeEncryptedV2)
       {
          if (rest.IsEmpty || rest.IndexOf('.') >= 0)
          {
@@ -904,6 +983,14 @@ public sealed class ActionTokenService : IActionTokenService
       ReadOnlySpan<byte> domainSep,
       ReadOnlySpan<byte> headerUtf8,
       Span<byte> destination32)
+      => DeriveSaltedSubkey(masterKey, domainSep, headerUtf8, salt: default, destination32);
+
+   private static void DeriveSaltedSubkey(
+      ReadOnlySpan<byte> masterKey,
+      ReadOnlySpan<byte> domainSep,
+      ReadOnlySpan<byte> headerUtf8,
+      ReadOnlySpan<byte> salt,
+      Span<byte> destination)
    {
       var infoLen = domainSep.Length + 1 + headerUtf8.Length;
       using var infoOwner = SpanOwner<byte>.Allocate(infoLen);
@@ -911,7 +998,7 @@ public sealed class ActionTokenService : IActionTokenService
       domainSep.CopyTo(info);
       info[domainSep.Length] = (byte)':';
       headerUtf8.CopyTo(info[(domainSep.Length + 1)..]);
-      HKDF.DeriveKey(HashAlgorithmName.SHA256, masterKey, destination32, salt: default, info: info);
+      HKDF.DeriveKey(HashAlgorithmName.SHA256, masterKey, destination, salt: salt, info: info);
    }
 
    private static void ComputeBindingHash(

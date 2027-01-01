@@ -20,6 +20,8 @@ namespace Beskar.Tokens.Mfa;
 public sealed class TotpService : ITotpService
 {
    private const string RecoveryAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+   private const int MaxOtpInputLength = 64;
+   private const int MaxRecoveryCodeInputLength = 128;
 
    private readonly IMfaReplayStore? _replayStore;
    private readonly ISymmetricTokenKeyProvider? _recoveryPepperProvider;
@@ -919,6 +921,11 @@ public sealed class TotpService : ITotpService
 
    private static bool TryNormalizeDigits(ReadOnlySpan<char> input, int expectedDigits, Span<char> destination)
    {
+      if (input.IsEmpty || input.Length > MaxOtpInputLength)
+      {
+         return false;
+      }
+
       var written = 0;
 
       for (var i = 0; i < input.Length; i++)
@@ -949,6 +956,11 @@ public sealed class TotpService : ITotpService
    private static bool TryNormalizeRecoveryCode(ReadOnlySpan<char> input, Span<char> destination, out int written)
    {
       written = 0;
+
+      if (input.IsEmpty || input.Length > MaxRecoveryCodeInputLength)
+      {
+         return false;
+      }
 
       for (var i = 0; i < input.Length; i++)
       {

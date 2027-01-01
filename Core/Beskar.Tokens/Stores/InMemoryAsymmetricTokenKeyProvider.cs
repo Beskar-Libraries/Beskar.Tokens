@@ -21,23 +21,34 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
 
    private const int DisposedBit = int.MinValue;
 
+   /// <summary>Default maximum number of compatible active keys scanned during keyless verification fallback.</summary>
+   public const int DefaultMaxKeylessFallbackKeys = 16;
+
    private readonly ReaderWriterLockSlim _gate = new(LockRecursionPolicy.NoRecursion);
    private readonly Dictionary<string, AsymmetricKeyEntry> _keys = new(StringComparer.Ordinal);
    private readonly TimeProvider _timeProvider;
    private readonly IEd25519Provider _ed25519;
    private readonly int _maxKeys;
+   private readonly int _maxKeylessFallbackKeys;
    private int _lockState;
 
    /// <summary>Initializes a new <see cref="InMemoryAsymmetricTokenKeyProvider"/>.</summary>
    public InMemoryAsymmetricTokenKeyProvider(
       TimeProvider? timeProvider = null,
       IEd25519Provider? ed25519Provider = null,
-      int maxKeys = 4096)
+      int maxKeys = 4096,
+      int maxKeylessFallbackKeys = DefaultMaxKeylessFallbackKeys)
    {
+      ArgumentOutOfRangeException.ThrowIfNegative(maxKeylessFallbackKeys);
+
       _timeProvider = timeProvider ?? TimeProvider.System;
       _ed25519 = ed25519Provider ?? Ed25519Provider.Instance;
       _maxKeys = Math.Max(16, maxKeys);
+      _maxKeylessFallbackKeys = maxKeylessFallbackKeys;
    }
+
+   /// <summary>Gets the maximum number of compatible keys allowed for keyless fallback verification.</summary>
+   public int MaxKeylessFallbackKeys => _maxKeylessFallbackKeys;
 
    /// <summary>Gets the current number of tracked key entries (including revoked tombstones).</summary>
    public int Count
@@ -914,6 +925,28 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
                : new Result<string, TokenError>(TokenError.InvalidSignature());
          }
 
+         if (_maxKeylessFallbackKeys == 0)
+         {
+            return new(TokenError.Create(TokenErrorCode.KeyNotFound, "Key identifier (kid) is required because keyless verification fallback is disabled."));
+         }
+
+         var compatibleCount = 0;
+
+         foreach (var entry in _keys.Values)
+         {
+            if (entry.IsRevoked
+               || (entry.ExpiresAtUtc.HasValue && now >= entry.ExpiresAtUtc.Value)
+               || !IsCompatibleWithJwt(entry, algorithm))
+            {
+               continue;
+            }
+
+            if (++compatibleCount > _maxKeylessFallbackKeys)
+            {
+               return new(TokenError.Create(TokenErrorCode.KeyNotFound, $"Key identifier (kid) is required when more than {_maxKeylessFallbackKeys} compatible verification keys are registered."));
+            }
+         }
+
          foreach (var entry in _keys.Values)
          {
             if (entry.IsRevoked
@@ -1080,6 +1113,30 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
                : new Result<string, TokenError>(TokenError.InvalidSignature());
          }
 
+         if (_maxKeylessFallbackKeys == 0)
+         {
+            return new(TokenError.Create(TokenErrorCode.KeyNotFound, "Key identifier (kid) is required because keyless verification fallback is disabled."));
+         }
+
+         var compatibleCount = 0;
+
+         foreach (var entry in _keys.Values)
+         {
+            if (entry.IsRevoked
+               || entry.PinnedJwtAlgorithm.HasValue
+               || (entry.ExpiresAtUtc.HasValue && now >= entry.ExpiresAtUtc.Value)
+               || entry.Ecdsa is null
+               || entry.CompressedP384PublicKey is null)
+            {
+               continue;
+            }
+
+            if (++compatibleCount > _maxKeylessFallbackKeys)
+            {
+               return new(TokenError.Create(TokenErrorCode.KeyNotFound, $"Key identifier (kid) is required when more than {_maxKeylessFallbackKeys} compatible verification keys are registered."));
+            }
+         }
+
          foreach (var entry in _keys.Values)
          {
             if (entry.IsRevoked
@@ -1231,6 +1288,29 @@ public sealed class InMemoryAsymmetricTokenKeyProvider : IAsymmetricTokenKeyProv
             return _ed25519.Verify(entry.PublicKeyBytes, preAuthData, signature)
                ? new Result<string, TokenError>(entry.KeyId)
                : new Result<string, TokenError>(TokenError.InvalidSignature());
+         }
+
+         if (_maxKeylessFallbackKeys == 0)
+         {
+            return new(TokenError.Create(TokenErrorCode.KeyNotFound, "Key identifier (kid) is required because keyless verification fallback is disabled."));
+         }
+
+         var compatibleCount = 0;
+
+         foreach (var entry in _keys.Values)
+         {
+            if (entry.IsRevoked
+               || entry.PinnedJwtAlgorithm.HasValue
+               || (entry.ExpiresAtUtc.HasValue && now >= entry.ExpiresAtUtc.Value)
+               || entry.Algorithm != AsymmetricKeyAlgorithm.Ed25519)
+            {
+               continue;
+            }
+
+            if (++compatibleCount > _maxKeylessFallbackKeys)
+            {
+               return new(TokenError.Create(TokenErrorCode.KeyNotFound, $"Key identifier (kid) is required when more than {_maxKeylessFallbackKeys} compatible verification keys are registered."));
+            }
          }
 
          foreach (var entry in _keys.Values)

@@ -190,6 +190,56 @@ public static class BeskarAspNetCoreExtensions
          return CreateForbiddenResult(httpContext, mismatchDecision.DenyReason);
       }
 
+      if (!string.IsNullOrEmpty(auth.TenantId) && !IsValidTenantIdentifier(auth.TenantId))
+      {
+         var invalidTenantReq = new PermissionEvaluationRequest<TMask>
+         {
+            IsAuthenticated = true,
+            SubjectId = auth.SubjectId,
+            TenantId = auth.TenantId,
+            TargetTenantId = CreateForcedTenantMismatchTarget(auth.TenantId),
+            RequiredMask = requiredMask,
+            Mode = mode,
+            Resource = resource ?? httpContext.Request.Path.Value,
+            Action = httpContext.Request.Method
+         };
+
+         var invalidTenantDecision = engine.Evaluate(in invalidTenantReq);
+         return CreateForbiddenResult(httpContext, invalidTenantDecision.DenyReason);
+      }
+
+      PermissionScope[] scopeHierarchy;
+
+      if (scopeResolver is not null)
+      {
+         var resolvedScopes = scopeResolver.Invoke(httpContext);
+
+         if (resolvedScopes is null || resolvedScopes.Length == 0)
+         {
+            var missingScopeReq = new PermissionEvaluationRequest<TMask>
+            {
+               IsAuthenticated = true,
+               SubjectId = auth.SubjectId,
+               TenantId = auth.TenantId,
+               TargetTenantId = targetTenantId,
+               GrantedMask = TMask.Empty,
+               RequiredMask = requiredMask,
+               Mode = PermissionCheckMode.All,
+               Resource = resource ?? httpContext.Request.Path.Value,
+               Action = httpContext.Request.Method
+            };
+
+            var missingScopeDecision = engine.Evaluate(in missingScopeReq);
+            return CreateForbiddenResult(httpContext, missingScopeDecision.DenyReason);
+         }
+
+         scopeHierarchy = resolvedScopes;
+      }
+      else
+      {
+         scopeHierarchy = [PermissionScope.Global];
+      }
+
       var hasEmbeddedMask = false;
       var embeddedMask = TMask.Empty;
 
@@ -247,36 +297,12 @@ public static class BeskarAspNetCoreExtensions
       }
       else
       {
-         if (!string.IsNullOrEmpty(auth.TenantId) && !IsValidTenantIdentifier(auth.TenantId))
-         {
-            var invalidTenantReq = new PermissionEvaluationRequest<TMask>
-            {
-               IsAuthenticated = true,
-               SubjectId = auth.SubjectId,
-               TenantId = auth.TenantId,
-               TargetTenantId = CreateForcedTenantMismatchTarget(auth.TenantId),
-               RequiredMask = requiredMask,
-               Mode = mode,
-               Resource = resource ?? httpContext.Request.Path.Value,
-               Action = httpContext.Request.Method
-            };
-
-            var invalidTenantDecision = engine.Evaluate(in invalidTenantReq);
-            return CreateForbiddenResult(httpContext, invalidTenantDecision.DenyReason);
-         }
-
          var roleStore = httpContext.RequestServices.GetRequiredService<IRolePermissionStore<TMask>>();
          var membershipStore = httpContext.RequestServices.GetService<IPermissionMembershipStore>();
          var overrideStore = httpContext.RequestServices.GetService<ISubjectPermissionOverrideStore<TMask>>();
          var elevationStore = httpContext.RequestServices.GetService<IMfaElevationStore>();
 
          var roles = auth.Roles ?? [];
-         var scopeHierarchy = scopeResolver?.Invoke(httpContext);
-
-         if (scopeHierarchy is null || scopeHierarchy.Length == 0)
-         {
-            scopeHierarchy = [PermissionScope.Global];
-         }
 
          var memberships = membershipStore is not null && !string.IsNullOrWhiteSpace(auth.SubjectId)
             ? await membershipStore.ResolveMembershipsAsync(auth.SubjectId, auth.TenantId, scopeHierarchy, httpContext.RequestAborted).ConfigureAwait(false)
