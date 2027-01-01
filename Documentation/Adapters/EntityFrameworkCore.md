@@ -49,7 +49,7 @@ builder.Services.AddBeskarPermissionSetEntityFrameworkCore<ProjectPermissionMask
 Each call registers:
 - Shared `EfCorePermissionMembershipStore<TDbContext>` as `IPermissionMembershipStore`.
 - Shared `EfCoreMfaElevationStore<TDbContext>` as `IMfaElevationStore`.
-- Domain-specific `EfCoreRolePermissionStore<TMask, TDbContext>` (`IRolePermissionStore<TMask>`) and `EfCoreSubjectPermissionOverrideStore<TMask, TDbContext>` (`ISubjectPermissionOverrideStore<TMask>`), partitioned by `permissionSetName`.
+- Domain-specific `EfCoreRolePermissionStore<TMask, TDbContext>` (`IRolePermissionStore<TMask>`) and `EfCoreSubjectPermissionOverrideStore<TMask, TDbContext>` (`ISubjectPermissionOverrideStore<TMask>`), partitioned by `permissionSetName` and automatically registered as `IPermissionGroupDeletionHandler`s so `DeleteGroupAsync` atomically removes orphaned overrides, synchronizes against concurrent override writes, and bumps `Revision`.
 - `PermissionPolicyEngine<TMask>` and `ScopedPermissionEvaluator<TMask>`.
 
 ## Pruning Expired Step-Up MFA Elevations
@@ -60,6 +60,6 @@ Run `PruneExpiredAsync(CancellationToken)` periodically from a background worker
 var prunedCount = await efMfaElevationStore.PruneExpiredAsync(ct);
 ```
 
-## Collation & Timezone Safety
+## Collation, Concurrency & Timezone Safety
 
-Every table uses a fixed-width 64-character lowercase ASCII SHA-256 ordinal primary key (`KeyHash`, `varchar(64)`) derived from its natural key columns via `PermissionEntityKeyHash`, keeping clustered primary keys well within SQL Server's 900-byte index limit and allowing case-variant tenant, subject, session, and scope keys to coexist cleanly under case-insensitive collations. All EF Core stores also perform post-query `StringComparison.Ordinal` verification. All expiration and creation timestamps are stored as UTC ticks (`long`) driven by injected `TimeProvider`.
+Every table uses a fixed-width 64-character lowercase ASCII SHA-256 ordinal primary key (`KeyHash`, `varchar(64)`) derived from its natural key columns via `PermissionEntityKeyHash`, keeping clustered primary keys well within SQL Server's 900-byte index limit and allowing case-variant tenant, subject, session, and scope keys to coexist cleanly under case-insensitive collations. Role-name normalization preserves full `StringComparison.OrdinalIgnoreCase` parity across BMP and non-BMP Unicode scripts (including Unicode 16 scripts), and all EF Core stores perform post-query `StringComparison.Ordinal` verification. `ResolveMembershipsAsync` re-verifies unmapped direct and parent group links against concurrent `DeleteGroupAsync` calls so deleted scoped groups never leak into unrelated scopes. All expiration and creation timestamps are stored as UTC ticks (`long`) driven by injected `TimeProvider`.

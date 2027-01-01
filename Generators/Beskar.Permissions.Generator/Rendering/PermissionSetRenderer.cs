@@ -307,7 +307,7 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
       RenderTryParseScopes(ref writer, maskName, globalMaskType);
       writer.WriteLine();
 
-      RenderTryGetRole(ref writer, maskName, globalMaskType, roles);
+      RenderTryGetRole(ref writer, maskName, globalMaskType, backingMaskType, roles);
       writer.WriteLine();
 
       RenderFormatScopes(ref writer, members);
@@ -529,7 +529,7 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
       writer.CloseBody();
    }
 
-   private static void RenderTryGetRole(ref CodeTextWriter writer, string maskName, string globalMaskType, PermissionRoleSpec[] roles)
+   private void RenderTryGetRole(ref CodeTextWriter writer, string maskName, string globalMaskType, string backingMaskType, PermissionRoleSpec[] roles)
    {
       writer.WriteLineInterpolated($"public static bool TryGetRole(global::System.ReadOnlySpan<char> roleName, out {maskName} mask)");
       writer.OpenBody();
@@ -546,6 +546,25 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
       }
 
       writer.WriteLine("mask = default;");
+      writer.WriteLine("return false;");
+      writer.CloseBody();
+      writer.WriteLine();
+
+      writer.WriteLineInterpolated($"public static bool TryGetRoleDirect(global::System.ReadOnlySpan<char> roleName, out {maskName} directMask)");
+      writer.OpenBody();
+
+      for (var i = 0; i < roles.Length; i++)
+      {
+         var role = roles[i];
+         writer.WriteLineInterpolated($"if (global::System.MemoryExtensions.Equals(roleName, global::System.MemoryExtensions.AsSpan({Quote(role.Name)}), global::System.StringComparison.OrdinalIgnoreCase))");
+         writer.OpenBody();
+         writer.WriteLineInterpolated($"directMask = {FormatMaskCreation(backingMaskType, role.DirectMask, _spec.BitWidth)};");
+         writer.WriteLine("return true;");
+         writer.CloseBody();
+         writer.WriteLine();
+      }
+
+      writer.WriteLine("directMask = default;");
       writer.WriteLine("return false;");
       writer.CloseBody();
       writer.WriteLine();
@@ -844,6 +863,7 @@ internal sealed class PermissionSetRenderer(SourceProductionContext context, in 
       writer.WriteLineInterpolated($"public bool TryParseScope(global::System.ReadOnlySpan<char> scope, out {globalMaskType} mask) => {globalMaskType}.TryParseScope(scope, out mask);");
       writer.WriteLineInterpolated($"public bool TryParseScopes(global::System.ReadOnlySpan<char> delimitedScopes, out {globalMaskType} mask, char separator = ' ', bool ignoreUnknown = false) => {globalMaskType}.TryParseScopes(delimitedScopes, out mask, separator, ignoreUnknown);");
       writer.WriteLineInterpolated($"public bool TryGetRoleMask(global::System.ReadOnlySpan<char> roleName, out {globalMaskType} mask) => {globalMaskType}.TryGetRole(roleName, out mask);");
+      writer.WriteLineInterpolated($"public bool TryGetRoleDirectMask(global::System.ReadOnlySpan<char> roleName, out {globalMaskType} directMask) => {globalMaskType}.TryGetRoleDirect(roleName, out directMask);");
       writer.WriteLineInterpolated($"public bool TryGetRoleDenyMask(global::System.ReadOnlySpan<char> roleName, out {globalMaskType} denyMask) => {globalMaskType}.TryGetRoleDenies(roleName, out denyMask);");
       writer.WriteLine("public bool TryGetDescriptor(int bitIndex, out global::Beskar.Permissions.Contracts.Models.PermissionDescriptor descriptor)");
       writer.OpenBody();

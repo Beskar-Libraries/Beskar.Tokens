@@ -47,7 +47,8 @@ Supports symmetric, classical asymmetric, and post-quantum FIPS 204 signing algo
 `JwtValidationOptions` enforces:
 - Explicit `AllowedAlgorithms` allow-list (`alg=none` and algorithm confusion are unconditionally rejected).
 - Strict canonical unpadded Base64Url decoding and maximum token length (`MaxTokenLength = 16_384`).
-- `ExpectedIssuer`, `ExpectedAudience`, `ExpectedSubject`, `RequiredType`, `RequiredScopes`, `RequireExpiration` (default `true`), `RequireTokenId`, `ClockSkew`, `MinIssuedAtUtc`, and `CheckRevocation`.
+- `ExpectedIssuer`, `ExpectedAudience`, `ExpectedSubject`, `RequiredType`, `RequiredScopes`, `RequireExpiration` (default `true`), `RequireTokenId`, `RequireKeyId`, `ClockSkew`, `MinIssuedAtUtc`, and `CheckRevocation`.
+- `InMemoryAsymmetricTokenKeyProvider` bounds keyless verification fallback to `DefaultMaxKeylessFallbackKeys` (`16`, configurable down to `0` to require `kid` unconditionally) so large multi-key rings cannot be abused for keyless CPU amplification.
 - `ExportJwksJson()` emits RFC 7517 JWKS (`EC`, `RSA`, `OKP` for Ed25519, and `AKP` for `ML-DSA-44`/`65`/`87`) containing active and non-revoked retired verification keys.
 
 ## PASETO v3 & v4 (`IPasetoTokenService` / `PasetoTokenService`)
@@ -65,13 +66,13 @@ Unlike JWT, PASETO eliminates algorithm negotiation on the wire: `PasetoValidati
 
 - **RFC 6238 TOTP**: SHA-1, SHA-256, and SHA-512 with stack-allocated `TryComputeTotp(ReadOnlySpan<byte>, Span<char>, out int)` (`413 ns`, `0 B`).
 - **Enrollment**: `CreateEnrollment(issuer, accountName)` returns a CSPRNG secret (`SecretBase32`) and properly escaped `otpauth://` URI.
-- **Replay & brute-force protection**: `IMfaReplayStore` tracks last accepted time-step per `subjectKey` (rejecting immediate replays with `TokenErrorCode.ReplayDetected`) and enforces `MaxFailedAttempts` / `LockoutDuration`.
+- **Replay, input-length & brute-force protection**: `TotpService` rejects oversized inputs (max 64 chars for OTP codes, 128 chars for recovery codes), while `IMfaReplayStore` tracks last accepted time-step per `subjectKey` (rejecting immediate replays with `TokenErrorCode.ReplayDetected`) and enforces `MaxFailedAttempts` / `LockoutDuration`.
 - **Single-use recovery codes**: `GenerateRecoveryCodes(count)` outputs plaintext codes for display once alongside keyed HMAC hashes (`HashedCodes`) verified in constant time by `VerifyRecoveryCode(...)`.
 
 ## Signed & Encrypted Action Tokens (`IActionTokenService` / `ActionTokenService`)
 
 Designed for magic-link logins, email verification, password resets, invitations, and account deletions:
 
-- **Authenticated encryption**: Setting `EncryptPayload = true` encrypts the payload with AES-256-GCM so emails, user IDs, and metadata never leak into URLs, browser history, or proxy logs.
+- **Authenticated encryption (`e2`)**: Setting `EncryptPayload = true` generates a 24-byte random salt per token, derives a unique 32-byte AES-256-GCM key and 12-byte nonce via HKDF-SHA256 (`bsk-action-aead-v2`), and encrypts the payload so emails, user IDs, and metadata never leak into URLs, browser history, or proxy logs without hitting static-key nonce-collision ceilings. Existing legacy `e` v1 encrypted tokens remain accepted during validation for zero-downtime upgrades.
 - **Purpose & context binding**: `ExpectedPurpose`, `ExpectedTarget`, and `BindingContext` (for example a browser session hash) are bound into the AEAD AAD / MAC so a token issued for email verification cannot be replayed against password reset.
-- **Single-use enforcement**: `SingleUse = true` + `Consume = true` atomically records token consumption in `IOneTimeTokenConsumptionStore` and rejects subsequent attempts with `TokenErrorCode.AlreadyConsumed`.
+- **Single-use & post-revocation expiry enforcement**: `Validate` re-checks token expiration immediately after `ITokenRevocationProvider.IsRevoked(...)` (closing boundary TOCTOU races for both peek and consume calls), and `SingleUse = true` + `Consume = true` atomically records token consumption in `IOneTimeTokenConsumptionStore` and rejects subsequent attempts with `TokenErrorCode.AlreadyConsumed`.

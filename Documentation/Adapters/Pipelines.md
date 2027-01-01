@@ -40,7 +40,10 @@ Adapts `Beskar.Pipelines.Contracts.Interfaces.ITokenRevocationStore` (such as `M
 - `IsRevoked(ReadOnlySpan<char> tokenId)` executes against the local in-memory revocation table on the hot path.
 
 ### `PipelinePermissionBridge`
-Provides C# 14 extension methods on `IScopedPermissionEvaluator<TMask>` accepting a `PipelinePrincipal?` directly so custom `[PipelineStage]` filters can run O(1) bitmask checks, explicit denies, scope attenuation, project/group overrides, and step-up MFA elevation across both HTTP and in-memory transports:
+Provides C# 14 extension methods on `PermissionPolicyEngine<TMask>` and `IScopedPermissionEvaluator<TMask>` accepting a `PipelinePrincipal` directly so custom `[PipelineStage]` filters can run O(1) bitmask checks, explicit denies, scope attenuation, project/group overrides, and step-up MFA elevation across both HTTP and in-memory transports.
+
+- **Strict API-key capability ceilings**: `ToPermissionContext` never elevates API-key principals (including bitmask-only `prm:` keys and zero-scope keys) with ambient `directGrants`, and always strips API-key MFA claims.
+- **Malformed tenant rejection**: non-empty `TenantId` values containing whitespace-only text, control characters, unpaired UTF-16 surrogates, or >128 characters fail closed across `ToPermissionContext`, `Evaluate`, and `EvaluateAsync`.
 
 ```csharp
 var decision = await evaluator.EvaluateAsync(

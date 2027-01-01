@@ -30,6 +30,12 @@ public interface IPermissionCatalog<TMask>
    /// <summary>Resolves a compile-time declared role name into its precomputed bitmask.</summary>
    public bool TryGetRoleMask(ReadOnlySpan<char> roleName, out TMask mask);
 
+   /// <summary>
+   /// Resolves a compile-time declared role name into its unexpanded direct grant bitmask (minus the role's own explicit denies)
+   /// so runtime policy evaluation can apply explicit denies prior to implication expansion.
+   /// </summary>
+   public bool TryGetRoleDirectMask(ReadOnlySpan<char> roleName, out TMask directMask);
+
    /// <summary>Resolves a compile-time declared role name into its precomputed explicit deny bitmask.</summary>
    public bool TryGetRoleDenyMask(ReadOnlySpan<char> roleName, out TMask denyMask);
 

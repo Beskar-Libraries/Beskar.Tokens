@@ -956,6 +956,7 @@ public sealed partial class PermissionSetGenerator
             denyPropId,
             rawRoles[i].Description,
             resolvedRoleMasks[i],
+            resolvedDirectGrants[i].Except(resolvedRoleDenies[i]),
             resolvedRoleDenies[i]);
       }
 
@@ -968,6 +969,8 @@ public sealed partial class PermissionSetGenerator
       {
          maskTypeName,
          "_mask",
+         "s_allMask",
+         "ValidateDefinedBits",
          "Empty",
          "All",
          "BitCapacity",
@@ -993,6 +996,7 @@ public sealed partial class PermissionSetGenerator
          "TryParseScope",
          "TryParseScopes",
          "TryGetRole",
+         "TryGetRoleDirect",
          "TryGetRoleDenies",
          "TryFormatScopes",
          "ToScopeString",
@@ -1315,6 +1319,8 @@ public sealed partial class PermissionSetGenerator
 
    private static bool IsReservedMaskStructMemberName(string identifier)
       => identifier is "_mask"
+         or "s_allMask"
+         or "ValidateDefinedBits"
          or "Empty"
          or "All"
          or "BitCapacity"
@@ -1348,6 +1354,7 @@ public sealed partial class PermissionSetGenerator
          or "TryParseScope"
          or "TryParseScopes"
          or "TryGetRole"
+         or "TryGetRoleDirect"
          or "TryGetRoleDenies"
          or "TryFormatScopes"
          or "ToScopeString"

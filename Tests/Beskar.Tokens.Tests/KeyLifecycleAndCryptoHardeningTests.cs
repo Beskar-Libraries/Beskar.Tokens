@@ -747,4 +747,106 @@ public sealed class KeyLifecycleAndCryptoHardeningTests
       writer.Advance(8);
       await Assert.That(() => writer.Advance(int.MaxValue)).Throws<ArgumentOutOfRangeException>();
    }
+
+   [Test]
+   public async Task AsymmetricKeyProviderBoundsKeylessFallbackWhenCompatibleKeysExceedLimit()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+      using var asym = new InMemoryAsymmetricTokenKeyProvider(clock, maxKeys: 64, maxKeylessFallbackKeys: 2);
+      var jwt = new JwtTokenService(asymmetricKeyProvider: asym, timeProvider: clock);
+      var paseto = new PasetoTokenService(asymmetricKeyProvider: asym, timeProvider: clock);
+
+      asym.GenerateKey("ed-1", AsymmetricKeyAlgorithm.Ed25519, makeActive: true);
+      asym.GenerateKey("ed-2", AsymmetricKeyAlgorithm.Ed25519, makeActive: true);
+      asym.GenerateKey("p384-1", AsymmetricKeyAlgorithm.EcdsaP384, makeActive: true);
+      asym.GenerateKey("p384-2", AsymmetricKeyAlgorithm.EcdsaP384, makeActive: true);
+
+      var nowUnix = clock.GetUtcNow().ToUnixTimeSeconds();
+      var expUnix = clock.GetUtcNow().AddMinutes(5).ToUnixTimeSeconds();
+      var keylessHeader = Base64Url.EncodeToString("{\"alg\":\"EdDSA\",\"typ\":\"JWT\"}"u8);
+      var keylessPayload = Base64Url.EncodeToString(Encoding.UTF8.GetBytes(string.Create(
+         CultureInfo.InvariantCulture,
+         $"{{\"sub\":\"user-keyless\",\"iat\":{nowUnix},\"exp\":{expUnix}}}")));
+      var keylessInput = Encoding.ASCII.GetBytes($"{keylessHeader}.{keylessPayload}");
+      var keylessSig = new byte[64];
+      var signKeylessRes = asym.TrySignJwt(JwtAlgorithm.EdDSA, keylessInput, keylessSig, out var keylessSigLen, "ed-1");
+
+      if (!signKeylessRes.HasValue)
+      {
+         throw new InvalidOperationException("Failed to sign keyless EdDSA JWT.");
+      }
+
+      var keylessJwt = $"{keylessHeader}.{keylessPayload}.{Base64Url.EncodeToString(keylessSig.AsSpan(0, keylessSigLen))}";
+
+      var keyedJwtRes = jwt.Issue(new JwtIssueRequest
+      {
+         Algorithm = JwtAlgorithm.EdDSA,
+         Subject = "user-keyed",
+         KeyId = "ed-1",
+         Lifetime = TimeSpan.FromMinutes(5)
+      });
+
+      var keylessV4Res = paseto.Issue(new PasetoIssueRequest
+      {
+         Version = PasetoVersion.V4,
+         Purpose = PasetoPurpose.Public,
+         Subject = "user-v4",
+         KeyId = "ed-1",
+         EmbedKeyIdInFooter = false,
+         Lifetime = TimeSpan.FromMinutes(5)
+      });
+
+      var keylessV3Res = paseto.Issue(new PasetoIssueRequest
+      {
+         Version = PasetoVersion.V3,
+         Purpose = PasetoPurpose.Public,
+         Subject = "user-v3",
+         KeyId = "p384-1",
+         EmbedKeyIdInFooter = false,
+         Lifetime = TimeSpan.FromMinutes(5)
+      });
+
+      if (!keyedJwtRes.HasValue
+         || !keylessV4Res.HasValue
+         || !keylessV3Res.HasValue)
+      {
+         throw new InvalidOperationException("Failed to issue asymmetric test tokens.");
+      }
+
+      await Assert.That(jwt.Validate(keylessJwt.AsSpan(), new JwtValidationOptions { AllowedAlgorithms = [JwtAlgorithm.EdDSA] }).HasValue).IsTrue();
+      await Assert.That(paseto.Validate(keylessV4Res.Success.AsSpan()).HasValue).IsTrue();
+      await Assert.That(paseto.Validate(keylessV3Res.Success.AsSpan()).HasValue).IsTrue();
+
+      asym.GenerateKey("ed-3", AsymmetricKeyAlgorithm.Ed25519, makeActive: true);
+      asym.GenerateKey("p384-3", AsymmetricKeyAlgorithm.EcdsaP384, makeActive: true);
+
+      var exceededJwt = jwt.Validate(keylessJwt.AsSpan(), new JwtValidationOptions { AllowedAlgorithms = [JwtAlgorithm.EdDSA] });
+      var exceededV4 = paseto.Validate(keylessV4Res.Success.AsSpan());
+      var exceededV3 = paseto.Validate(keylessV3Res.Success.AsSpan());
+      var keyedStillValid = jwt.Validate(keyedJwtRes.Success.AsSpan(), new JwtValidationOptions { AllowedAlgorithms = [JwtAlgorithm.EdDSA] });
+
+      await Assert.That(exceededJwt.Failed).IsTrue();
+      await Assert.That(exceededJwt.Error.Code).IsEqualTo(TokenErrorCode.KeyNotFound);
+      await Assert.That(exceededV4.Failed).IsTrue();
+      await Assert.That(exceededV4.Error.Code).IsEqualTo(TokenErrorCode.KeyNotFound);
+      await Assert.That(exceededV3.Failed).IsTrue();
+      await Assert.That(exceededV3.Error.Code).IsEqualTo(TokenErrorCode.KeyNotFound);
+      await Assert.That(keyedStillValid.HasValue).IsTrue();
+
+      using var disabledKeyless = new InMemoryAsymmetricTokenKeyProvider(clock, maxKeylessFallbackKeys: 0);
+      disabledKeyless.GenerateKey("only-ed", AsymmetricKeyAlgorithm.Ed25519, makeActive: true);
+      var strictJwt = new JwtTokenService(asymmetricKeyProvider: disabledKeyless, timeProvider: clock);
+      var strictSig = new byte[64];
+      var strictSignRes = disabledKeyless.TrySignJwt(JwtAlgorithm.EdDSA, keylessInput, strictSig, out var strictSigLen, "only-ed");
+
+      if (!strictSignRes.HasValue)
+      {
+         throw new InvalidOperationException("Failed to sign single keyless test token.");
+      }
+
+      var singleKeyless = $"{keylessHeader}.{keylessPayload}.{Base64Url.EncodeToString(strictSig.AsSpan(0, strictSigLen))}";
+      var strictVal = strictJwt.Validate(singleKeyless.AsSpan(), new JwtValidationOptions { AllowedAlgorithms = [JwtAlgorithm.EdDSA] });
+      await Assert.That(strictVal.Failed).IsTrue();
+      await Assert.That(strictVal.Error.Code).IsEqualTo(TokenErrorCode.KeyNotFound);
+   }
 }

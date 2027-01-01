@@ -6,6 +6,7 @@ namespace Beskar.Permissions.Tests.Fixtures;
 [PermissionSet(Width = PermissionMaskWidth.Bits128)]
 [PermissionRole("Viewer", "orders:read", "billing:read")]
 [PermissionRole("Operator", "orders:write", "webhooks:manage", Inherits = ["Viewer"])]
+[PermissionRole("Deleter", "orders:delete")]
 [PermissionRole("Admin", "*", Denies = ["security:impersonate"])]
 public enum SmallAppPermission
 {

@@ -1,5 +1,6 @@
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Interfaces;
+using Beskar.Audit.Contracts.Models;
 using Beskar.Audit.DependencyInjection;
 using Beskar.Audit.Sinks.DependencyInjection;
 using Beskar.Audit.Sinks.Memory;
@@ -285,5 +286,108 @@ public sealed class AuditAdapterComprehensiveTests
 
       concrete.Record(new TokenAuditEvent(BaseTime, TokenAuditAction.JwtValidationFailed, TokenFormat.Jwt, "u1", "acme", null, null, false, TokenErrorCode.InvalidSignature));
       await concrete.FlushAsync();
+   }
+
+   [Test]
+   public async Task ValidationFailureFloodDoesNotDropCriticalLifecycleOrAuthorizationDenialEvents()
+   {
+      var gatedSink = new GatedCollectingAuditSink();
+      var services = new ServiceCollection();
+      services.AddBeskarAudit(static o => o.HashChainMode = AuditHashChainMode.InRecorder);
+      services.AddSingleton<IAuditSink>(gatedSink);
+      services.AddBeskarTokensAudit(new TokenAuditOptions
+      {
+         MaxQueuedEvents = 64
+      });
+
+      await using var provider = services.BuildServiceProvider();
+      var sink = provider.GetRequiredService<BeskarTokensAuditSink>();
+
+      sink.Record(new TokenAuditEvent(BaseTime, TokenAuditAction.JwtValidationFailed, TokenFormat.Jwt, null, null, null, null, false, TokenErrorCode.MalformedToken));
+      await gatedSink.WaitUntilFirstWriteEnteredAsync(TimeSpan.FromSeconds(5));
+
+      for (var i = 0; i < 300; i++)
+      {
+         sink.Record(new TokenAuditEvent(BaseTime, TokenAuditAction.JwtValidationFailed, TokenFormat.Jwt, null, null, null, null, false, TokenErrorCode.MalformedToken));
+      }
+
+      sink.Record(new TokenAuditEvent(BaseTime, TokenAuditAction.ApiKeyCreated, TokenFormat.ApiKey, "u1", "acme", "k-new", "pep-1", true, TokenErrorCode.None));
+      sink.Record(new TokenAuditEvent(BaseTime, TokenAuditAction.ApiKeyRevoked, TokenFormat.ApiKey, "u1", "acme", "k-old", "pep-1", true, TokenErrorCode.None));
+      sink.Record(new TokenAuditEvent(BaseTime, TokenAuditAction.TokenRevoked, TokenFormat.Jwt, "u1", "acme", "jti-1", null, true, TokenErrorCode.None));
+      sink.Record(new TokenAuditEvent(BaseTime, TokenAuditAction.TotpEnrolled, TokenFormat.Totp, "u1", "acme", null, null, true, TokenErrorCode.None));
+      sink.Record(new TokenAuditEvent(BaseTime, TokenAuditAction.TotpLockedOut, TokenFormat.Totp, "u1", "acme", null, null, true, TokenErrorCode.LockedOut));
+      sink.Record(new TokenAuditEvent(BaseTime, TokenAuditAction.RecoveryCodeConsumed, TokenFormat.RecoveryCode, "u1", "acme", null, null, true, TokenErrorCode.None));
+      sink.Record(new TokenAuditEvent(BaseTime, TokenAuditAction.ActionTokenConsumed, TokenFormat.ActionToken, "u1", "acme", "act-1", "k1", true, TokenErrorCode.None));
+      sink.OnEvaluated(new PermissionAuditEvent(BaseTime, "u1", "acme", "/admin", "DELETE", false, PermissionDenyReason.MissingPermissions, "admin:root", "admin:root"));
+
+      gatedSink.Release();
+      await sink.FlushAsync();
+
+      var recorded = gatedSink.Snapshot();
+      var eventCodes = recorded.Select(static r => r.EventCode).ToHashSet(StringComparer.Ordinal);
+
+      await Assert.That(sink.TotalDropped).IsGreaterThan(0L);
+      await Assert.That(eventCodes.Contains($"auth.{TokenAuditAction.ApiKeyCreated.ToFastString()}")).IsTrue();
+      await Assert.That(eventCodes.Contains($"auth.{TokenAuditAction.ApiKeyRevoked.ToFastString()}")).IsTrue();
+      await Assert.That(eventCodes.Contains($"auth.{TokenAuditAction.TokenRevoked.ToFastString()}")).IsTrue();
+      await Assert.That(eventCodes.Contains($"auth.{TokenAuditAction.TotpEnrolled.ToFastString()}")).IsTrue();
+      await Assert.That(eventCodes.Contains($"auth.{TokenAuditAction.TotpLockedOut.ToFastString()}")).IsTrue();
+      await Assert.That(eventCodes.Contains($"auth.{TokenAuditAction.RecoveryCodeConsumed.ToFastString()}")).IsTrue();
+      await Assert.That(eventCodes.Contains($"auth.{TokenAuditAction.ActionTokenConsumed.ToFastString()}")).IsTrue();
+      await Assert.That(eventCodes.Contains("auth.permission.denied")).IsTrue();
+   }
+
+   private sealed class GatedCollectingAuditSink : IAuditSink
+   {
+      private readonly Lock _gate = new();
+      private readonly List<AuditRecord> _records = [];
+      private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+      private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+      private int _blockedOnce;
+
+      public Task WaitUntilFirstWriteEnteredAsync(TimeSpan timeout)
+         => _entered.Task.WaitAsync(timeout);
+
+      public void Release()
+         => _release.TrySetResult();
+
+      public AuditRecord[] Snapshot()
+      {
+         lock (_gate)
+         {
+            return [.. _records];
+         }
+      }
+
+      public async ValueTask WriteAsync(AuditRecord record, CancellationToken ct = default)
+      {
+         if (Interlocked.Exchange(ref _blockedOnce, 1) == 0)
+         {
+            _entered.TrySetResult();
+            await _release.Task.ConfigureAwait(false);
+         }
+
+         lock (_gate)
+         {
+            _records.Add(record);
+         }
+      }
+
+      public async ValueTask WriteBatchAsync(IReadOnlyList<AuditRecord> records, CancellationToken ct = default)
+      {
+         if (Interlocked.Exchange(ref _blockedOnce, 1) == 0)
+         {
+            _entered.TrySetResult();
+            await _release.Task.ConfigureAwait(false);
+         }
+
+         lock (_gate)
+         {
+            for (var i = 0; i < records.Count; i++)
+            {
+               _records.Add(records[i]);
+            }
+         }
+      }
    }
 }

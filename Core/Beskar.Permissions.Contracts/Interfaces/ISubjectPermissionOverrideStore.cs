@@ -50,6 +50,12 @@ public interface ISubjectPermissionOverrideStore<TMask>
       PermissionScope scope = default,
       CancellationToken ct = default);
 
+   /// <summary>Removes all per-group/team permission overrides for <paramref name="groupId"/> in <paramref name="tenantId"/> across every scope.</summary>
+   public ValueTask<int> RemoveAllGroupOverridesAsync(
+      string groupId,
+      string? tenantId = null,
+      CancellationToken ct = default);
+
    /// <summary>
    /// Resolves the aggregated active (non-expired) additional grants and explicit denies for <paramref name="subjectId"/>
    /// and all of its <paramref name="groupIds"/> across <paramref name="scopeHierarchy"/>.

@@ -37,6 +37,11 @@ public static class PipelinePermissionBridge
          return PrincipalPermissionContext<TMask>.Anonymous;
       }
 
+      if (!string.IsNullOrEmpty(principal.TenantId) && !IsValidTenantIdentifier(principal.TenantId))
+      {
+         return PrincipalPermissionContext<TMask>.Anonymous;
+      }
+
       var isApiKey = PipelinePrincipalOrigin.IsApiKey(principal);
       var scopeMask = TMask.Empty;
       var hasEmbeddedMask = false;
@@ -97,10 +102,10 @@ public static class PipelinePermissionBridge
       if (isApiKey)
       {
          granted = hasEmbeddedMask
-            ? embeddedMask.Union(directGrants)
+            ? embeddedMask
             : hasExplicitScopes
-               ? scopeMask.Union(directGrants)
-               : directGrants;
+               ? scopeMask
+               : TMask.Empty;
          combinedDenies = explicitDenies;
          effectiveMfa = null;
       }
@@ -157,6 +162,25 @@ public static class PipelinePermissionBridge
          ArgumentNullException.ThrowIfNull(engine);
          ArgumentNullException.ThrowIfNull(principal);
          ArgumentNullException.ThrowIfNull(roleStore);
+
+         if (principal.IsAuthenticated
+            && !string.IsNullOrEmpty(principal.TenantId)
+            && !IsValidTenantIdentifier(principal.TenantId))
+         {
+            var invalidTenantReq = new PermissionEvaluationRequest<TMask>
+            {
+               IsAuthenticated = true,
+               SubjectId = principal.UserId,
+               TenantId = principal.TenantId,
+               TargetTenantId = CreateForcedTenantMismatchTarget(principal.TenantId),
+               GrantedMask = TMask.Empty,
+               ExplicitDenyMask = explicitDenies,
+               RequiredMask = requiredMask,
+               Mode = mode
+            };
+
+            return engine.Evaluate(in invalidTenantReq);
+         }
 
          if (principal.IsAuthenticated && HasMalformedEmbeddedMask<TMask>(principal.Scopes.Span))
          {
@@ -350,5 +374,44 @@ public static class PipelinePermissionBridge
       }
 
       return false;
+   }
+
+   private static string CreateForcedTenantMismatchTarget(string? actualTenantId)
+      => string.Equals(actualTenantId, "__invalid_tenant__", StringComparison.Ordinal)
+         ? "__invalid_tenant_alt__"
+         : "__invalid_tenant__";
+
+   private static bool IsValidTenantIdentifier(string tenantId)
+   {
+      if (string.IsNullOrWhiteSpace(tenantId) || tenantId.Length > 128)
+      {
+         return false;
+      }
+
+      for (var i = 0; i < tenantId.Length; i++)
+      {
+         var ch = tenantId[i];
+
+         if (char.IsControl(ch))
+         {
+            return false;
+         }
+
+         if (char.IsHighSurrogate(ch))
+         {
+            if (i + 1 >= tenantId.Length || !char.IsLowSurrogate(tenantId[i + 1]))
+            {
+               return false;
+            }
+
+            i++;
+         }
+         else if (char.IsLowSurrogate(ch))
+         {
+            return false;
+         }
+      }
+
+      return true;
    }
 }

@@ -1321,6 +1321,130 @@ public sealed class EfCorePermissionsHardeningTests
       await Assert.That(resolvedBeta.RoleNames.Contains("Admin")).IsFalse();
    }
 
+   [Test]
+   public async Task ResolveMembershipsDoesNotTraverseDeletedScopedParentGroup()
+   {
+      var clock = new EfTestClock(new DateTimeOffset(2026, 9, 1, 12, 0, 0, TimeSpan.Zero));
+      var connectionString = $"DataSource=beskar_parent_race_{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
+      await using var anchor = new SqliteConnection(connectionString);
+      await anchor.OpenAsync();
+
+      var plainOptions = new DbContextOptionsBuilder<BeskarPermissionsDbContext>()
+         .UseSqlite(connectionString)
+         .Options;
+
+      await using (var setupDb = new BeskarPermissionsDbContext(plainOptions))
+      {
+         await setupDb.Database.EnsureCreatedAsync();
+      }
+
+      var factory = new DelegateDbContextFactory(plainOptions);
+      using var plainStore = new EfCorePermissionMembershipStore<BeskarPermissionsDbContext>(factory, clock);
+
+      await plainStore.UpsertGroupAsync("parent-alpha", "Alpha Parent", "acme", PermissionScope.Project("alpha"));
+      await plainStore.UpsertGroupAsync("child-global", "Child Global", "acme", PermissionScope.Global, parentGroupId: "parent-alpha");
+      await plainStore.AddMemberToGroupAsync("child-global", "user:alice", "acme");
+
+      var groupSelectHits = 0;
+      var interceptor = new SqlCommandGateInterceptor(
+         sql => sql.Contains("PermissionGroups", StringComparison.OrdinalIgnoreCase)
+            && sql.Contains("SELECT", StringComparison.OrdinalIgnoreCase)
+            && Interlocked.Increment(ref groupSelectHits) == 2,
+         async _ =>
+         {
+            await plainStore.DeleteGroupAsync("parent-alpha", "acme").ConfigureAwait(false);
+         },
+         maxMatches: 1,
+         beforeExecution: true);
+
+      var racedOptions = new DbContextOptionsBuilder<BeskarPermissionsDbContext>()
+         .UseSqlite(connectionString)
+         .AddInterceptors(interceptor)
+         .Options;
+
+      using var racedStore = new EfCorePermissionMembershipStore<BeskarPermissionsDbContext>(
+         new DelegateDbContextFactory(racedOptions),
+         clock);
+
+      var resolvedBeta = await racedStore.ResolveMembershipsAsync(
+         "user:alice",
+         "acme",
+         PermissionScope.Chain(PermissionScope.Project("beta")));
+
+      await Assert.That(resolvedBeta.GroupIds.Contains("child-global")).IsTrue();
+      await Assert.That(resolvedBeta.GroupIds.Contains("parent-alpha")).IsFalse();
+   }
+
+   [Test]
+   public async Task DeleteGroupRemovesImplicitGroupStateBumpsOverrideRevisionAndCleansSeparateOverrideStores()
+   {
+      await using var db = await SqliteTestDatabase<BeskarPermissionsDbContext>.CreateAsync(static o => new BeskarPermissionsDbContext(o));
+      var clock = new EfTestClock(new DateTimeOffset(2026, 9, 1, 12, 0, 0, TimeSpan.Zero));
+      var separateOverrides = new InMemorySubjectPermissionOverrideStore<EfProjectPermissionMask>(clock);
+      using var memberships = new EfCorePermissionMembershipStore<BeskarPermissionsDbContext>(
+         db.Factory,
+         clock,
+         [separateOverrides]);
+      var efOverrides = new EfCoreSubjectPermissionOverrideStore<EfProjectPermissionMask, BeskarPermissionsDbContext>(
+         db.Factory,
+         "Project",
+         clock);
+
+      await memberships.AddMemberToGroupAsync("implicit-team", "user:alice", "acme");
+      await efOverrides.SetGroupOverrideAsync("implicit-team", EfProjectPermissionMask.Delete, tenantId: "acme");
+      await separateOverrides.SetGroupOverrideAsync("implicit-team", EfProjectPermissionMask.Secrets, tenantId: "acme");
+
+      var efRevBefore = efOverrides.Revision;
+      var memRevBefore = separateOverrides.Revision;
+
+      var deletedImplicit = await memberships.DeleteGroupAsync("implicit-team", "acme");
+
+      await Assert.That(deletedImplicit).IsTrue();
+      await Assert.That(efOverrides.Revision).IsGreaterThan(efRevBefore);
+      await Assert.That(separateOverrides.Revision).IsGreaterThan(memRevBefore);
+
+      string[] implicitGroupIds = ["implicit-team"];
+      var efAfter = await efOverrides.ResolveOverridesAsync("user:alice", implicitGroupIds, "acme");
+      var memAfter = await separateOverrides.ResolveOverridesAsync("user:alice", implicitGroupIds, "acme");
+
+      await Assert.That(efAfter.AdditionalGrants.IsEmpty).IsTrue();
+      await Assert.That(memAfter.AdditionalGrants.IsEmpty).IsTrue();
+
+      var deletedMissing = await memberships.DeleteGroupAsync("implicit-team", "acme");
+      await Assert.That(deletedMissing).IsFalse();
+   }
+
+   [Test]
+   public async Task UnicodeSixteenNonBmpOrdinalIgnoreCaseRolesDoNotResurrectAndRevokeConsistently()
+   {
+      await using var db = await SqliteTestDatabase<BeskarPermissionsDbContext>.CreateAsync(static o => new BeskarPermissionsDbContext(o));
+      var clock = new EfTestClock(new DateTimeOffset(2026, 9, 1, 12, 0, 0, TimeSpan.Zero));
+      using var roleStore = new EfCoreRolePermissionStore<EfProjectPermissionMask, BeskarPermissionsDbContext>(
+         db.Factory,
+         EfProjectPermissionCatalog.Instance,
+         "Garay",
+         clock);
+      using var memberships = new EfCorePermissionMembershipStore<BeskarPermissionsDbContext>(db.Factory, clock);
+
+      const string upperGaray = "\U00010D50";
+      const string lowerGaray = "\U00010D70";
+
+      await roleStore.SetRoleAsync(upperGaray, EfProjectPermissionMask.All, "acme");
+      var removedRole = await roleStore.RemoveRoleAsync(lowerGaray, "acme");
+      await roleStore.RefreshAsync();
+
+      await Assert.That(removedRole).IsTrue();
+      await Assert.That(roleStore.ResolveRoles([upperGaray], "acme")).IsEqualTo(EfProjectPermissionMask.Empty);
+      await Assert.That(roleStore.ResolveRoles([lowerGaray], "acme")).IsEqualTo(EfProjectPermissionMask.Empty);
+
+      await memberships.AssignRoleToSubjectAsync("u1", upperGaray, "acme");
+      var revokedAssignment = await memberships.RevokeRoleFromSubjectAsync("u1", lowerGaray, "acme");
+      var resolved = await memberships.ResolveMembershipsAsync("u1", "acme");
+
+      await Assert.That(revokedAssignment).IsTrue();
+      await Assert.That(resolved.RoleNames.Length).IsEqualTo(0);
+   }
+
    private sealed class RetryingExecutionStrategyFactory(ExecutionStrategyDependencies dependencies) : IExecutionStrategyFactory
    {
       public IExecutionStrategy Create()

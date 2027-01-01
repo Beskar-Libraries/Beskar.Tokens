@@ -173,7 +173,7 @@ public sealed class PermissionPolicyEngine<TMask>
 
       if (request.RequireMfa || request.MaxMfaAge.HasValue)
       {
-         if (!request.MfaVerifiedAtUtc.HasValue)
+         if (!request.MfaVerifiedAtUtc.HasValue || request.MfaVerifiedAtUtc.Value == DateTimeOffset.MinValue)
          {
             return new(
                IsAllowed: false,

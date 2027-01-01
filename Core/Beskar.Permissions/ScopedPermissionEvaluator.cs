@@ -36,6 +36,12 @@ public sealed class ScopedPermissionEvaluator<TMask> : IScopedPermissionEvaluato
       _membershipStore = membershipStore;
       _overrideStore = overrideStore;
       _elevationStore = elevationStore;
+
+      if (membershipStore is InMemoryPermissionMembershipStore inMemoryMemberships
+         && overrideStore is IPermissionGroupDeletionHandler deletionHandler)
+      {
+         inMemoryMemberships.RegisterWeakGroupDeletionHandler(deletionHandler);
+      }
    }
 
    /// <inheritdoc />
@@ -194,17 +200,18 @@ public sealed class ScopedPermissionEvaluator<TMask> : IScopedPermissionEvaluato
          && _elevationStore is not null
          && !string.IsNullOrWhiteSpace(request.SubjectId))
       {
+         var sessionId = string.IsNullOrWhiteSpace(request.SessionId) ? null : request.SessionId;
          var grant = await _elevationStore.GetActiveElevationAsync(
             request.SubjectId,
             request.TenantId,
-            request.SessionId,
+            sessionId,
             scopeHierarchy,
             ct).ConfigureAwait(false);
 
          var now = _policyEngine.TimeProvider.GetUtcNow();
 
          if (grant is not null
-            && grant.IsApplicableTo(request.SubjectId, request.TenantId, request.SessionId, scopeHierarchy, now)
+            && grant.IsApplicableTo(request.SubjectId, request.TenantId, sessionId, scopeHierarchy, now)
             && (!effectiveMfaVerifiedAt.HasValue || grant.VerifiedAtUtc > effectiveMfaVerifiedAt.Value))
          {
             effectiveMfaVerifiedAt = grant.VerifiedAtUtc;

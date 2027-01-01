@@ -343,4 +343,197 @@ public sealed class PasswordsMfaAndActionTokenHardeningTests
       await Assert.That(zeroCostRes.IsValid).IsFalse();
       await Assert.That(zeroCostRes.Error?.Code).IsEqualTo(TokenErrorCode.MalformedToken);
    }
+
+   [Test]
+   public async Task ActionTokenValidationEnforcesPostRevocationExpiryForPeekAndConsume()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+      using var sym = InMemorySymmetricTokenKeyProvider.CreateRandom(32, "act-race", clock);
+      var consumption = new InMemoryOneTimeTokenConsumptionStore(clock);
+      var advancingRevocation = new ClockAdvancingRevocationProvider(clock, TimeSpan.FromMinutes(10));
+      var service = new ActionTokenService(sym, consumption, advancingRevocation, timeProvider: clock);
+
+      var issuedRes = service.Issue(new ActionTokenRequest
+      {
+         Purpose = ActionTokenPurpose.PasswordReset,
+         SubjectId = "user:race",
+         Lifetime = TimeSpan.FromMinutes(5)
+      });
+
+      if (!issuedRes.HasValue)
+      {
+         throw new InvalidOperationException("Failed to issue action token.");
+      }
+
+      var peekAfterBoundary = service.Validate(issuedRes.Success.Token.AsSpan(), new ActionTokenVerificationRequest
+      {
+         ExpectedPurpose = ActionTokenPurpose.PasswordReset,
+         Consume = false
+      });
+
+      await Assert.That(peekAfterBoundary.Failed).IsTrue();
+      await Assert.That(peekAfterBoundary.Error.Code).IsEqualTo(TokenErrorCode.Expired);
+
+      var clock2 = new DeterministicTestClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+      using var sym2 = InMemorySymmetricTokenKeyProvider.CreateRandom(32, "act-race2", clock2);
+      var service2 = new ActionTokenService(
+         sym2,
+         new InMemoryOneTimeTokenConsumptionStore(clock2),
+         new ClockAdvancingRevocationProvider(clock2, TimeSpan.FromMinutes(10)),
+         timeProvider: clock2);
+
+      var issued2Res = service2.Issue(new ActionTokenRequest
+      {
+         Purpose = ActionTokenPurpose.EmailVerification,
+         SubjectId = "user:race2",
+         Lifetime = TimeSpan.FromMinutes(5)
+      });
+
+      if (!issued2Res.HasValue)
+      {
+         throw new InvalidOperationException("Failed to issue second action token.");
+      }
+
+      var consumeAfterBoundary = service2.Validate(issued2Res.Success.Token.AsSpan(), new ActionTokenVerificationRequest
+      {
+         ExpectedPurpose = ActionTokenPurpose.EmailVerification,
+         Consume = true
+      });
+
+      await Assert.That(consumeAfterBoundary.Failed).IsTrue();
+      await Assert.That(consumeAfterBoundary.Error.Code).IsEqualTo(TokenErrorCode.Expired);
+   }
+
+   [Test]
+   public async Task EncryptedActionTokensDerivePerTokenKeysAndValidateLegacyV1Payloads()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+      var masterKey = RandomNumberGenerator.GetBytes(32);
+      using var sym = new InMemorySymmetricTokenKeyProvider("act-k1", masterKey, clock);
+      var service = new ActionTokenService(sym, new InMemoryOneTimeTokenConsumptionStore(clock), timeProvider: clock);
+
+      var tokARes = service.Issue(new ActionTokenRequest
+      {
+         Purpose = ActionTokenPurpose.MagicLinkLogin,
+         SubjectId = "user:aead",
+         TokenId = "fixed-token-id",
+         EncryptPayload = true,
+         Lifetime = TimeSpan.FromMinutes(10)
+      });
+
+      var tokBRes = service.Issue(new ActionTokenRequest
+      {
+         Purpose = ActionTokenPurpose.MagicLinkLogin,
+         SubjectId = "user:aead",
+         TokenId = "fixed-token-id",
+         EncryptPayload = true,
+         Lifetime = TimeSpan.FromMinutes(10)
+      });
+
+      if (!tokARes.HasValue || !tokBRes.HasValue)
+      {
+         throw new InvalidOperationException("Failed to issue encrypted action tokens.");
+      }
+
+      var partsA = tokARes.Success.Token.Split('.');
+      var partsB = tokBRes.Success.Token.Split('.');
+      await Assert.That(partsA.Length).IsEqualTo(4);
+      await Assert.That(partsA[1]).IsEqualTo("e2");
+      await Assert.That(partsB[1]).IsEqualTo("e2");
+      await Assert.That(partsA[3]).IsNotEqualTo(partsB[3]);
+
+      var bodyA = Base64Url.DecodeFromChars(partsA[3]);
+      var bodyB = Base64Url.DecodeFromChars(partsB[3]);
+      await Assert.That(bodyA.AsSpan(0, 24).SequenceEqual(bodyB.AsSpan(0, 24))).IsFalse();
+
+      var valV2 = service.Validate(tokARes.Success.Token.AsSpan(), new ActionTokenVerificationRequest
+      {
+         ExpectedPurpose = ActionTokenPurpose.MagicLinkLogin,
+         RequireEncrypted = true,
+         Consume = false
+      });
+      await Assert.That(valV2.HasValue).IsTrue();
+
+      var now = clock.GetUtcNow();
+      var exp = now.AddMinutes(10);
+      var headerV1 = "bsk_act.e.act-k1";
+      var headerV1Utf8 = Encoding.UTF8.GetBytes(headerV1);
+      var infoV1 = Encoding.UTF8.GetBytes($"bsk-action-aead-v1:{headerV1}");
+      var legacyKey = new byte[32];
+      HKDF.DeriveKey(HashAlgorithmName.SHA256, masterKey, legacyKey, salt: default, info: infoV1);
+
+      var legacyPayload = Encoding.UTF8.GetBytes(string.Create(
+         CultureInfo.InvariantCulture,
+         $"{{\"jti\":\"legacy-v1-id\",\"pur\":{(int)ActionTokenPurpose.MagicLinkLogin},\"sub\":\"user:legacy\",\"iat\":{now.UtcTicks},\"exp\":{exp.UtcTicks},\"su\":true,\"mu\":1}}"));
+      var legacyNonce = RandomNumberGenerator.GetBytes(12);
+      var legacyCipher = new byte[legacyPayload.Length];
+      var legacyTag = new byte[16];
+
+      using (var aesGcm = new AesGcm(legacyKey, 16))
+      {
+         aesGcm.Encrypt(legacyNonce, legacyPayload, legacyCipher, legacyTag, associatedData: headerV1Utf8);
+      }
+
+      var legacyRaw = new byte[12 + legacyCipher.Length + 16];
+      legacyNonce.CopyTo(legacyRaw, 0);
+      legacyCipher.CopyTo(legacyRaw, 12);
+      legacyTag.CopyTo(legacyRaw, 12 + legacyCipher.Length);
+      var legacyToken = $"{headerV1}.{Base64Url.EncodeToString(legacyRaw)}";
+
+      var valV1 = service.Validate(legacyToken.AsSpan(), new ActionTokenVerificationRequest
+      {
+         ExpectedPurpose = ActionTokenPurpose.MagicLinkLogin,
+         ExpectedSubjectId = "user:legacy",
+         RequireEncrypted = true,
+         Consume = true
+      });
+      await Assert.That(valV1.HasValue).IsTrue();
+   }
+
+   [Test]
+   public async Task TotpAndRecoveryCodeVerificationRejectOversizedPaddedInputs()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+      var replay = new InMemoryMfaReplayStore(clock);
+      using var pepper = InMemorySymmetricTokenKeyProvider.CreateRandom(32, "totp-pep", clock);
+      var totp = new TotpService(replay, pepper, timeProvider: clock);
+      var secret = RandomNumberGenerator.GetBytes(20);
+
+      var validCode = new char[6];
+      await Assert.That(totp.TryComputeTotp(secret, validCode, out _)).IsTrue();
+      var oversizedOtp = new string(' ', 4096) + new string(validCode);
+
+      var otpRes = totp.VerifyTotp(secret, oversizedOtp.AsSpan());
+      await Assert.That(otpRes.Failed).IsTrue();
+      await Assert.That(otpRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidCode);
+
+      var hotpRes = totp.VerifyHotp(secret, oversizedOtp.AsSpan(), 0);
+      await Assert.That(hotpRes.Failed).IsTrue();
+      await Assert.That(hotpRes.Error.Code).IsEqualTo(TokenErrorCode.InvalidCode);
+
+      var recoveryRes = totp.GenerateRecoveryCodes(count: 2);
+
+      if (!recoveryRes.HasValue)
+      {
+         throw new InvalidOperationException("Failed to generate recovery codes.");
+      }
+
+      var oversizedRecovery = new string('-', 4096) + recoveryRes.Success.PlaintextCodes[0];
+      var verifyRecovery = totp.VerifyRecoveryCode(oversizedRecovery.AsSpan(), recoveryRes.Success.HashedCodes);
+      await Assert.That(verifyRecovery.Failed).IsTrue();
+      await Assert.That(verifyRecovery.Error.Code).IsEqualTo(TokenErrorCode.InvalidCode);
+   }
+
+   private sealed class ClockAdvancingRevocationProvider(DeterministicTestClock clock, TimeSpan advanceBy) : ITokenRevocationProvider
+   {
+      public bool IsRevoked(ReadOnlySpan<char> tokenId)
+      {
+         clock.Advance(advanceBy);
+         return false;
+      }
+
+      public void Revoke(string tokenId, DateTimeOffset expiresAtUtc)
+      {
+      }
+   }
 }

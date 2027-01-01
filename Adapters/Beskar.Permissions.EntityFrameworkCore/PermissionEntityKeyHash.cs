@@ -12,6 +12,7 @@ namespace Beskar.Permissions.EntityFrameworkCore;
 public static class PermissionEntityKeyHash
 {
    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+   private static readonly Lazy<Dictionary<int, int>> LazyOrdinalIgnoreCaseFallback = new(BuildOrdinalIgnoreCaseFallbackMap);
 
    private const byte RoleTag = 1;
    private const byte GroupTag = 2;
@@ -203,6 +204,18 @@ public static class PermissionEntityKeyHash
          return rune;
       }
 
+      var candidate = TryUpperInvariantOrdinalIgnoreCase(rune);
+
+      if (LazyOrdinalIgnoreCaseFallback.Value.TryGetValue(candidate.Value, out var canonicalValue))
+      {
+         return new Rune(canonicalValue);
+      }
+
+      return candidate;
+   }
+
+   private static Rune TryUpperInvariantOrdinalIgnoreCase(Rune rune)
+   {
       var upper = Rune.ToUpperInvariant(rune);
 
       if (upper == rune)
@@ -217,6 +230,81 @@ public static class PermissionEntityKeyHash
       return originalBuf[..origLen].Equals(upperBuf[..upperLen], StringComparison.OrdinalIgnoreCase)
          ? upper
          : rune;
+   }
+
+   private static Dictionary<int, int> BuildOrdinalIgnoreCaseFallbackMap()
+   {
+      var classes = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
+
+      for (var cp = 0x80; cp <= 0x1FFFF; cp++)
+      {
+         if (cp is >= 0xD800 and <= 0xDFFF)
+         {
+            continue;
+         }
+
+         var text = new Rune(cp).ToString();
+
+         if (!classes.TryGetValue(text, out var members))
+         {
+            members = new List<int>(1);
+            classes[text] = members;
+         }
+
+         members.Add(cp);
+      }
+
+      var fallback = new Dictionary<int, int>();
+
+      foreach (var members in classes.Values)
+      {
+         if (members.Count <= 1)
+         {
+            continue;
+         }
+
+         var canonical = int.MaxValue;
+         var firstNorm = TryUpperInvariantOrdinalIgnoreCase(new Rune(members[0])).Value;
+         var diverges = false;
+
+         for (var i = 0; i < members.Count; i++)
+         {
+            var cp = members[i];
+
+            if (cp < canonical)
+            {
+               canonical = cp;
+            }
+
+            if (TryUpperInvariantOrdinalIgnoreCase(new Rune(cp)).Value != firstNorm)
+            {
+               diverges = true;
+            }
+         }
+
+         if (!diverges)
+         {
+            continue;
+         }
+
+         for (var i = 0; i < members.Count; i++)
+         {
+            var cp = members[i];
+            var norm = TryUpperInvariantOrdinalIgnoreCase(new Rune(cp)).Value;
+
+            if (norm != canonical)
+            {
+               fallback[norm] = canonical;
+            }
+
+            if (cp != canonical)
+            {
+               fallback[cp] = canonical;
+            }
+         }
+      }
+
+      return fallback;
    }
 
    private static string Compute(byte tag, bool hasKind, byte kind, params ReadOnlySpan<string> parts)

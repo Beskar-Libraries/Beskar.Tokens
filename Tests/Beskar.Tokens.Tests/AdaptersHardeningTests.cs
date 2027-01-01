@@ -1267,4 +1267,214 @@ public sealed class AdaptersHardeningTests
          await app.StopAsync();
       }
    }
+
+   [Test]
+   public async Task PipelinePermissionBridgeEnforcesApiKeyCeilingForMaskOnlyAndZeroScopeKeysAndRejectsMalformedTenantIds()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 8, 1, 12, 0, 0, TimeSpan.Zero));
+      using var sym = InMemorySymmetricTokenKeyProvider.CreateRandom(32, "pipe-ceil", clock);
+      var jwt = new JwtTokenService(sym, timeProvider: clock);
+      var apiKeys = new ApiKeyService(new InMemoryApiKeyStore(), sym, timeProvider: clock);
+      var auth = new CompositePipelineTokenAuthenticator(jwtService: jwt, apiKeyService: apiKeys, timeProvider: clock);
+      var catalog = TestApiPermissionCatalog.Instance;
+      var roleStore = new InMemoryRolePermissionStore<TestApiPermissionMask>(catalog);
+      var engine = new PermissionPolicyEngine<TestApiPermissionMask>(catalog, clock);
+
+      var maskOnlyKeyRes = await apiKeys.CreateAsync(new ApiKeyCreateRequest
+      {
+         OwnerId = "svc:mask-only",
+         TenantId = "acme",
+         PermissionMask = TestApiPermissionMask.OrdersRead.ToCompactString()
+      });
+
+      var zeroScopeKeyRes = await apiKeys.CreateAsync(new ApiKeyCreateRequest
+      {
+         OwnerId = "svc:zero-scope",
+         TenantId = "acme"
+      });
+
+      var mixedKeyRes = await apiKeys.CreateAsync(new ApiKeyCreateRequest
+      {
+         OwnerId = "svc:mixed",
+         TenantId = "acme",
+         PermissionMask = TestApiPermissionMask.OrdersRead.ToCompactString(),
+         Scopes = ["orders:read", "orders:write"]
+      });
+
+      if (!maskOnlyKeyRes.HasValue || !zeroScopeKeyRes.HasValue || !mixedKeyRes.HasValue)
+      {
+         throw new InvalidOperationException("Failed to create test API keys.");
+      }
+
+      await Assert.That(auth.TryAuthenticate(maskOnlyKeyRes.Success.PlaintextKey.AsSpan(), out var maskOnlyPrincipal)).IsTrue();
+      await Assert.That(auth.TryAuthenticate(zeroScopeKeyRes.Success.PlaintextKey.AsSpan(), out var zeroScopePrincipal)).IsTrue();
+      await Assert.That(auth.TryAuthenticate(mixedKeyRes.Success.PlaintextKey.AsSpan(), out var mixedPrincipal)).IsTrue();
+
+      if (maskOnlyPrincipal is null || zeroScopePrincipal is null || mixedPrincipal is null)
+      {
+         throw new InvalidOperationException("Expected authenticated API key principals.");
+      }
+
+      var maskOnlyCtx = PipelinePermissionBridge.ToPermissionContext(
+         maskOnlyPrincipal,
+         catalog,
+         roleStore,
+         directGrants: TestApiPermissionMask.AdminRoot);
+
+      var maskOnlyRead = maskOnlyCtx.CreateRequest(TestApiPermissionMask.OrdersRead);
+      var maskOnlyAdmin = maskOnlyCtx.CreateRequest(TestApiPermissionMask.AdminRoot);
+      await Assert.That(engine.Evaluate(in maskOnlyRead).IsAllowed).IsTrue();
+      await Assert.That(engine.Evaluate(in maskOnlyAdmin).IsAllowed).IsFalse();
+
+      var zeroScopeCtx = PipelinePermissionBridge.ToPermissionContext(
+         zeroScopePrincipal,
+         catalog,
+         roleStore,
+         directGrants: TestApiPermissionMask.AdminRoot);
+
+      var zeroScopeAdmin = zeroScopeCtx.CreateRequest(TestApiPermissionMask.AdminRoot);
+      await Assert.That(engine.Evaluate(in zeroScopeAdmin).IsAllowed).IsFalse();
+
+      var mixedCtx = PipelinePermissionBridge.ToPermissionContext(
+         mixedPrincipal,
+         catalog,
+         roleStore,
+         directGrants: TestApiPermissionMask.OrdersWrite);
+
+      var mixedWrite = mixedCtx.CreateRequest(TestApiPermissionMask.OrdersWrite);
+      await Assert.That(engine.Evaluate(in mixedWrite).IsAllowed).IsFalse();
+
+      var malformedTenantPrincipal = new PipelinePrincipal(
+         "user:malformed-tid",
+         "Malformed",
+         "acme\r",
+         ["Admin"],
+         [],
+         clock.GetUtcNow().AddMinutes(10),
+         "tok-bad-tid");
+
+      var badTidCtx = PipelinePermissionBridge.ToPermissionContext(malformedTenantPrincipal, catalog, roleStore);
+      await Assert.That(badTidCtx.IsAuthenticated).IsFalse();
+
+      var badTidEval = engine.Evaluate(malformedTenantPrincipal, roleStore, TestApiPermissionMask.OrdersRead);
+      await Assert.That(badTidEval.IsAllowed).IsFalse();
+      await Assert.That(badTidEval.DenyReason).IsEqualTo(PermissionDenyReason.TenantMismatch);
+   }
+
+   [Test]
+   public async Task RequirePermissionsFailsClosedWhenConfiguredScopeResolverReturnsEmptyAndRejectsMalformedApiKeyTenantId()
+   {
+      var clock = new DeterministicTestClock(new DateTimeOffset(2026, 8, 1, 12, 0, 0, TimeSpan.Zero));
+      var observer = new CapturingTokensPermissionAuditObserver();
+      using var symTemplate = InMemorySymmetricTokenKeyProvider.CreateRandom(32, "scope-fc", clock);
+
+      var builder = WebApplication.CreateSlimBuilder();
+      builder.Logging.ClearProviders();
+      builder.WebHost.UseUrls("http://127.0.0.1:0");
+
+      builder.Services.AddSingleton<TimeProvider>(clock);
+      builder.Services.AddSingleton<IPermissionAuditObserver>(observer);
+      builder.Services.AddBeskarTokens(symTemplate);
+      builder.Services.AddBeskarPermissionSet<TestApiPermissionMask, TestApiPermissionCatalog>();
+
+      await using var app = builder.Build();
+      app.UseBeskarTokens();
+
+      app.MapGet("/scoped-resource", static () => Results.Text("allowed"))
+         .RequirePermissions(
+            TestApiPermissionMask.AdminRoot,
+            scopeResolver: static ctx =>
+            {
+               var project = ctx.Request.Headers["X-Project-Id"].FirstOrDefault();
+
+               if (string.IsNullOrWhiteSpace(project))
+               {
+                  return [];
+               }
+
+               return PermissionScope.Chain(PermissionScope.Project(project));
+            });
+
+      app.MapGet("/open-api-resource", static () => Results.Text("allowed"))
+         .RequirePermissions(TestApiPermissionMask.OrdersRead);
+
+      await app.StartAsync();
+
+      try
+      {
+         using var client = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
+         var jwt = app.Services.GetRequiredService<IJwtTokenService>();
+         var apiKeys = app.Services.GetRequiredService<IApiKeyService>();
+         var overrides = app.Services.GetRequiredService<ISubjectPermissionOverrideStore<TestApiPermissionMask>>();
+
+         await overrides.SetSubjectOverrideAsync(
+            "user:scoped",
+            TestApiPermissionMask.Empty,
+            explicitDenies: TestApiPermissionMask.AdminRoot,
+            tenantId: "acme",
+            scope: PermissionScope.Project("alpha"));
+
+         var userJwtRes = jwt.Issue(new JwtIssueRequest
+         {
+            Subject = "user:scoped",
+            TenantId = "acme",
+            PermissionMask = TestApiPermissionMask.AdminRoot.ToCompactString(),
+            Lifetime = TimeSpan.FromMinutes(10)
+         });
+
+         if (!userJwtRes.HasValue)
+         {
+            throw new InvalidOperationException("Failed to issue user JWT.");
+         }
+
+         using (var unresolvedScopeReq = new HttpRequestMessage(HttpMethod.Get, "/scoped-resource"))
+         {
+            unresolvedScopeReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", userJwtRes.Success);
+            var resp = await client.SendAsync(unresolvedScopeReq);
+            await Assert.That(resp.StatusCode).IsEqualTo(HttpStatusCode.Forbidden);
+         }
+
+         using (var deniedProjectReq = new HttpRequestMessage(HttpMethod.Get, "/scoped-resource"))
+         {
+            deniedProjectReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", userJwtRes.Success);
+            deniedProjectReq.Headers.Add("X-Project-Id", "alpha");
+            var resp = await client.SendAsync(deniedProjectReq);
+            await Assert.That(resp.StatusCode).IsEqualTo(HttpStatusCode.Forbidden);
+         }
+
+         using (var allowedProjectReq = new HttpRequestMessage(HttpMethod.Get, "/scoped-resource"))
+         {
+            allowedProjectReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", userJwtRes.Success);
+            allowedProjectReq.Headers.Add("X-Project-Id", "beta");
+            var resp = await client.SendAsync(allowedProjectReq);
+            await Assert.That(resp.StatusCode).IsEqualTo(HttpStatusCode.OK);
+         }
+
+         var malformedApiKeyRes = await apiKeys.CreateAsync(new ApiKeyCreateRequest
+         {
+            OwnerId = "svc:bad-tid",
+            TenantId = "   ",
+            PermissionMask = TestApiPermissionMask.OrdersRead.ToCompactString()
+         });
+
+         if (!malformedApiKeyRes.HasValue)
+         {
+            throw new InvalidOperationException("Failed to issue test API key.");
+         }
+
+         using (var badApiKeyReq = new HttpRequestMessage(HttpMethod.Get, "/open-api-resource"))
+         {
+            badApiKeyReq.Headers.Add("X-Api-Key", malformedApiKeyRes.Success.PlaintextKey);
+            var resp = await client.SendAsync(badApiKeyReq);
+            await Assert.That(resp.StatusCode).IsEqualTo(HttpStatusCode.Forbidden);
+         }
+
+         var audited = observer.Snapshot();
+         await Assert.That(audited.Any(static e => e.SubjectId == "svc:bad-tid" && e.DenyReason == PermissionDenyReason.TenantMismatch)).IsTrue();
+      }
+      finally
+      {
+         await app.StopAsync();
+      }
+   }
 }

@@ -3,7 +3,9 @@ using Beskar.Permissions.Contracts.Enums;
 using Beskar.Permissions.Contracts.Interfaces;
 using Beskar.Permissions.Contracts.Models;
 using Beskar.Permissions.Contracts.Primitives;
+using Beskar.Permissions.DependencyInjection;
 using Beskar.Permissions.Tests.Fixtures;
+using Microsoft.Extensions.DependencyInjection;
 using TUnit.Assertions;
 using TUnit.Assertions.Extensions;
 using TUnit.Core;
@@ -755,6 +757,171 @@ public sealed class CorePermissionsHardeningTests
       await Assert.That(deleted).IsTrue();
       await Assert.That(resolved.GroupIds.Length).IsEqualTo(0);
       await Assert.That(resolved.RoleNames.Length).IsEqualTo(0);
+   }
+
+   [Test]
+   public async Task DenyingCompileTimeRoleImplyingPermissionSuppressesDerivedPermissionsAndHonorsExpandImplicationsFalse()
+   {
+      var clock = new PermissionsTestClock(new DateTimeOffset(2026, 8, 1, 12, 0, 0, TimeSpan.Zero));
+      var catalog = SmallAppPermissionCatalog.Instance;
+      var roleStore = new InMemoryRolePermissionStore<SmallAppPermissionMask>(catalog);
+      var overrides = new InMemorySubjectPermissionOverrideStore<SmallAppPermissionMask>(clock);
+      var engine = new PermissionPolicyEngine<SmallAppPermissionMask>(catalog, clock);
+      var evaluator = new ScopedPermissionEvaluator<SmallAppPermissionMask>(engine, roleStore, overrideStore: overrides);
+
+      await overrides.SetSubjectOverrideAsync(
+         "user:deleter",
+         SmallAppPermissionMask.Empty,
+         explicitDenies: SmallAppPermissionMask.OrdersDelete,
+         tenantId: "acme");
+
+      var deniedWrite = await evaluator.EvaluateAsync(new ScopedPermissionEvaluationRequest<SmallAppPermissionMask>
+      {
+         IsAuthenticated = true,
+         SubjectId = "user:deleter",
+         TenantId = "acme",
+         TokenRoles = ["Deleter"],
+         RequiredMask = SmallAppPermissionMask.OrdersWrite
+      });
+
+      var deniedRead = await evaluator.EvaluateAsync(new ScopedPermissionEvaluationRequest<SmallAppPermissionMask>
+      {
+         IsAuthenticated = true,
+         SubjectId = "user:deleter",
+         TenantId = "acme",
+         TokenRoles = ["Deleter"],
+         RequiredMask = SmallAppPermissionMask.OrdersRead
+      });
+
+      await Assert.That(deniedWrite.IsAllowed).IsFalse();
+      await Assert.That(deniedRead.IsAllowed).IsFalse();
+
+      roleStore.SetRole(
+         "BlockDelete",
+         SmallAppPermissionMask.Empty,
+         tenantId: "acme",
+         explicitDenyMask: SmallAppPermissionMask.OrdersDelete);
+
+      var resolvedCombined = roleStore.ResolveRoles(["Deleter", "BlockDelete"], "acme");
+      await Assert.That(resolvedCombined.IsEmpty).IsTrue();
+
+      var unexpandedWrite = await evaluator.EvaluateAsync(new ScopedPermissionEvaluationRequest<SmallAppPermissionMask>
+      {
+         IsAuthenticated = true,
+         SubjectId = "user:other",
+         TenantId = "acme",
+         TokenRoles = ["Deleter"],
+         RequiredMask = SmallAppPermissionMask.OrdersWrite,
+         ExpandImplications = false
+      });
+
+      var unexpandedDelete = await evaluator.EvaluateAsync(new ScopedPermissionEvaluationRequest<SmallAppPermissionMask>
+      {
+         IsAuthenticated = true,
+         SubjectId = "user:other",
+         TenantId = "acme",
+         TokenRoles = ["Deleter"],
+         RequiredMask = SmallAppPermissionMask.OrdersDelete,
+         ExpandImplications = false
+      });
+
+      await Assert.That(unexpandedWrite.IsAllowed).IsFalse();
+      await Assert.That(unexpandedDelete.IsAllowed).IsTrue();
+   }
+
+   [Test]
+   public async Task DeletingGroupRemovesOrphanedOverridesAcrossStandaloneAndDiInMemoryStores()
+   {
+      var clock = new PermissionsTestClock(new DateTimeOffset(2026, 8, 1, 12, 0, 0, TimeSpan.Zero));
+      var memberships = new InMemoryPermissionMembershipStore(clock);
+      var overrides = new InMemorySubjectPermissionOverrideStore<SmallAppPermissionMask>(clock);
+      var roleStore = new InMemoryRolePermissionStore<SmallAppPermissionMask>(SmallAppPermissionCatalog.Instance);
+      var engine = new PermissionPolicyEngine<SmallAppPermissionMask>(SmallAppPermissionCatalog.Instance, clock);
+      var evaluator = new ScopedPermissionEvaluator<SmallAppPermissionMask>(engine, roleStore, memberships, overrides);
+
+      await memberships.UpsertGroupAsync("team-ops", "Ops", "acme");
+      await memberships.AddMemberToGroupAsync("team-ops", "user:old", "acme");
+      await overrides.SetGroupOverrideAsync("team-ops", SmallAppPermissionMask.OrdersDelete, tenantId: "acme");
+      var revisionBeforeDelete = overrides.Revision;
+
+      var deleted = await memberships.DeleteGroupAsync("team-ops", "acme");
+      await Assert.That(deleted).IsTrue();
+      await Assert.That(overrides.Revision).IsGreaterThan(revisionBeforeDelete);
+
+      await memberships.UpsertGroupAsync("team-ops", "New Low Priv Team", "acme");
+      await memberships.AddMemberToGroupAsync("team-ops", "user:new", "acme");
+
+      var recreatedEval = await evaluator.EvaluateAsync(new ScopedPermissionEvaluationRequest<SmallAppPermissionMask>
+      {
+         IsAuthenticated = true,
+         SubjectId = "user:new",
+         TenantId = "acme",
+         RequiredMask = SmallAppPermissionMask.OrdersDelete
+      });
+
+      await Assert.That(recreatedEval.IsAllowed).IsFalse();
+
+      var services = new ServiceCollection();
+      services.AddSingleton<TimeProvider>(clock);
+      services.AddBeskarPermissionSet<DomainOrgPermissionMask, DomainOrgPermissionCatalog>();
+      services.AddBeskarPermissionSet<DomainProjectPermissionMask, DomainProjectPermissionCatalog>();
+
+      await using var provider = services.BuildServiceProvider();
+      var diMemberships = provider.GetRequiredService<IPermissionMembershipStore>();
+      var orgOverrides = provider.GetRequiredService<ISubjectPermissionOverrideStore<DomainOrgPermissionMask>>();
+      var projOverrides = provider.GetRequiredService<ISubjectPermissionOverrideStore<DomainProjectPermissionMask>>();
+
+      await orgOverrides.SetGroupOverrideAsync("implicit-override-only", DomainOrgPermissionMask.Audit, tenantId: "acme");
+      await projOverrides.SetGroupOverrideAsync("implicit-override-only", DomainProjectPermissionMask.Delete, tenantId: "acme");
+
+      var deletedImplicit = await diMemberships.DeleteGroupAsync("implicit-override-only", "acme");
+      await Assert.That(deletedImplicit).IsTrue();
+
+      string[] implicitGroupIds = ["implicit-override-only"];
+      var orgAfter = await orgOverrides.ResolveOverridesAsync("u1", implicitGroupIds, "acme");
+      var projAfter = await projOverrides.ResolveOverridesAsync("u1", implicitGroupIds, "acme");
+
+      await Assert.That(orgAfter.AdditionalGrants.IsEmpty).IsTrue();
+      await Assert.That(projAfter.AdditionalGrants.IsEmpty).IsTrue();
+   }
+
+   [Test]
+   public async Task ScopedEvaluatorNormalizesWhitespaceSessionIdAndPolicyEngineRejectsMinValueMfaTimestamp()
+   {
+      var clock = new PermissionsTestClock(new DateTimeOffset(2026, 8, 1, 12, 0, 0, TimeSpan.Zero));
+      var roleStore = new InMemoryRolePermissionStore<SmallAppPermissionMask>(SmallAppPermissionCatalog.Instance);
+      var elevations = new InMemoryMfaElevationStore(clock);
+      var engine = new PermissionPolicyEngine<SmallAppPermissionMask>(SmallAppPermissionCatalog.Instance, clock);
+      var evaluator = new ScopedPermissionEvaluator<SmallAppPermissionMask>(engine, roleStore, elevationStore: elevations);
+
+      var whitespaceSessionRes = await evaluator.EvaluateAsync(new ScopedPermissionEvaluationRequest<SmallAppPermissionMask>
+      {
+         IsAuthenticated = true,
+         SubjectId = "user:alice",
+         SessionId = "   ",
+         TenantId = "acme",
+         DirectGrants = SmallAppPermissionMask.OrdersDelete,
+         RequiredMask = SmallAppPermissionMask.OrdersDelete,
+         RequireMfa = true
+      });
+
+      await Assert.That(whitespaceSessionRes.IsAllowed).IsFalse();
+      await Assert.That(whitespaceSessionRes.DenyReason).IsEqualTo(PermissionDenyReason.MfaRequired);
+
+      var minValueMfaReq = new PermissionEvaluationRequest<SmallAppPermissionMask>
+      {
+         IsAuthenticated = true,
+         SubjectId = "user:alice",
+         GrantedMask = SmallAppPermissionMask.OrdersDelete,
+         RequiredMask = SmallAppPermissionMask.OrdersDelete,
+         RequireMfa = true,
+         MaxMfaAge = null,
+         MfaVerifiedAtUtc = default(DateTimeOffset)
+      };
+
+      var minValueMfaRes = engine.Evaluate(in minValueMfaReq);
+      await Assert.That(minValueMfaRes.IsAllowed).IsFalse();
+      await Assert.That(minValueMfaRes.DenyReason).IsEqualTo(PermissionDenyReason.MfaRequired);
    }
 
    private sealed class DefaultStructMembershipStore : IPermissionMembershipStore
