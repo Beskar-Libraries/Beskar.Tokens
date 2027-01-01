@@ -420,4 +420,54 @@ public sealed class PermissionSetGeneratorComprehensiveGenerationTests
       await Assert.That(reasons.Count).IsGreaterThan(0);
       await Assert.That(reasons.All(static r => r is IncrementalStepRunReason.Cached or IncrementalStepRunReason.Unchanged)).IsTrue();
    }
+
+   [Test]
+   public async Task GeneratedDirectRoleMaskExcludesTransitiveImplicationsAndAvoidsReservedHelperNameCollisions()
+   {
+      const string source = """
+         using Beskar.Permissions.Contracts.Attributes;
+         using Beskar.Permissions.Contracts.Enums;
+
+         namespace DirectRoleVerify;
+
+         [PermissionSet(Width = PermissionMaskWidth.Bits128)]
+         [PermissionRole("Deleter", "orders:delete")]
+         public enum ReservedNamePerm
+         {
+            [Permission("orders:read")]
+            s_allMask = 0,
+
+            [Permission("orders:write", Implies = ["orders:read"])]
+            ValidateDefinedBits = 1,
+
+            [Permission("orders:delete", Implies = ["orders:write"])]
+            TryGetRoleDirect = 2
+         }
+
+         public static class DirectHarness
+         {
+            public static bool DirectMaskExcludesImpliedBits()
+               => ReservedNamePermCatalog.Instance.TryGetRoleDirectMask("Deleter", out var direct)
+                  && ReservedNamePermCatalog.Instance.TryGetRoleMask("Deleter", out var expanded)
+                  && direct.Count == 1
+                  && direct.Has(ReservedNamePerm.TryGetRoleDirect)
+                  && !direct.Has(ReservedNamePerm.ValidateDefinedBits)
+                  && !direct.Has(ReservedNamePerm.s_allMask)
+                  && expanded.Count == 3;
+         }
+         """;
+
+      var (runResult, outputCompilation, diagnostics) = GeneratorTestHarness.Run(source);
+
+      await Assert.That(runResult.GeneratedTrees.Length).IsEqualTo(1);
+      await Assert.That(diagnostics.Where(static d => d.Severity == DiagnosticSeverity.Error).Count()).IsEqualTo(0);
+
+      using var ms = new MemoryStream();
+      var emit = outputCompilation.Emit(ms);
+      await Assert.That(emit.Success).IsTrue();
+
+      var asm = ReflectAssembly.Load(ms.ToArray());
+      var harness = asm.GetType("DirectRoleVerify.DirectHarness")!;
+      await Assert.That((bool)harness.GetMethod("DirectMaskExcludesImpliedBits")!.Invoke(null, null)!).IsTrue();
+   }
 }
