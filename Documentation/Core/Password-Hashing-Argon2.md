@@ -41,7 +41,14 @@ Pass stable account/tenant context into `associatedData` (RFC 9106 parameter `X`
 
 ```csharp
 var aad = Encoding.UTF8.GetBytes($"{tenantId}|{userId}");
-var encoded = hasher.HashPassword(password.AsSpan(), aad).Success!;
+var hashResult = hasher.HashPassword(password.AsSpan(), aad);
+
+if (!hashResult.HasValue)
+{
+   throw new InvalidOperationException(hashResult.Error.Message);
+}
+
+var encoded = hashResult.Success;
 var result = hasher.VerifyPassword(password.AsSpan(), encoded.AsSpan(), aad);
 ```
 
@@ -57,7 +64,7 @@ If an attacker with SQL write access copies a password hash row from one user to
 
 ## Legacy PBKDF2 Migration & Account-Enumeration Defense
 
-- **Legacy PBKDF2**: When `AllowLegacyPbkdf2Verification = true` (default), existing `$pbkdf2-sha512$i=...` and `$pbkdf2-sha256$i=...` hashes verify in constant time and always report `NeedsRehash = true` so users upgrade transparently to `Argon2id` on next login.
+- **Legacy PBKDF2**: Disabled by default (`AllowLegacyPbkdf2Verification = false`). When opted in (`AllowLegacyPbkdf2Verification = true`), existing `$pbkdf2-sha512$i=...` and `$pbkdf2-sha256$i=...` hashes verify in constant time (enforcing `MinPbkdf2Iterations` / `MaxAllowedPbkdf2Iterations`) and always report `NeedsRehash = true` so users upgrade transparently to `Argon2id` on next login.
 - **Timing side-channel mitigation**: When an account lookup returns no user during login, call `passwordHasher.VerifyDummy(password.AsSpan())` to perform a full `Argon2id` computation at active cost parameters before returning a generic login error.
 
 ## Audit Trail Integration

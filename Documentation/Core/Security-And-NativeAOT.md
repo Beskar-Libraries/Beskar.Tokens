@@ -3,12 +3,15 @@
 ## Fail-Closed Cryptographic Invariants
 
 - **Constant-time secret comparisons**: API key HMAC verification, PASETO MAC checks, action token verification, recovery codes, and `Argon2id` hash comparisons use `CryptographicOperations.FixedTimeEquals`.
-- **No algorithm confusion**: `JwtTokenService` rejects `alg=none`, rejects symmetric tokens presented as asymmetric (and vice versa), and validates incoming `alg` headers against `JwtValidationOptions.AllowedAlgorithms` before touching key rings.
-- **Canonical Base64Url & wire validation**: Non-canonical padding/bits, control characters, CR/LF injection, and oversized payloads are rejected prior to JSON parsing or cryptographic operations.
-- **Bounded stores never fail open**:
-  - `InMemoryMfaReplayStore` tracks per-subject replay time steps and failed-attempt lockouts with atomic expiry checks.
+- **No algorithm confusion or keyless CPU amplification**: `JwtTokenService` rejects `alg=none`, rejects symmetric tokens presented as asymmetric (and vice versa), and validates incoming `alg` headers against `JwtValidationOptions.AllowedAlgorithms` before touching key rings. `InMemoryAsymmetricTokenKeyProvider` caps keyless fallback verification (`DefaultMaxKeylessFallbackKeys = 16`, configurable down to `0`) so large multi-key rings fail closed before cryptographic work when `kid` is omitted.
+- **Per-token AEAD keys & post-revocation expiry re-checks**: Encrypted action tokens (`e2`) derive a unique AES-256-GCM key and nonce per token from a 24-byte random salt via HKDF-SHA256, and JWT, PASETO, and action token validation all re-check expiration immediately after revocation lookups to close boundary TOCTOU windows.
+- **Canonical Base64Url & wire validation**: Non-canonical padding/bits, control characters, CR/LF injection, oversized OTP/recovery inputs, and oversized payloads are rejected prior to JSON parsing or cryptographic operations.
+- **Bounded stores & audit lanes never fail open**:
+  - `InMemoryTokenRevocationProvider`, `InMemoryOneTimeTokenConsumptionStore`, and `InMemoryMfaReplayStore` track active-eviction watermarks so bounded eviction fails closed until evicted windows expire.
   - `InMemoryMfaElevationStore` bounds active entries (`maxEntries`) by pruning expired grants and evicting soonest-expiring windows so attackers cannot exhaust memory or bypass MFA.
   - `InMemoryPasswordPepperProvider` refuses re-registering previously revoked key identifiers.
+  - `BeskarTokensAuditSink` isolates high-volume unauthenticated validation failures in a dedicated bounded lane so malformed-token floods cannot evict or starve critical security lifecycle mutations or authorization denials.
+- **Fail-closed authorization & group lifecycle hygiene**: Compile-time `[PermissionRole]`s resolve unexpanded direct grants so explicit denies suppress implied permissions, `DeleteGroupAsync` cascades group override cleanup via `IPermissionGroupDeletionHandler`, and configured `scopeResolver` / `targetTenantResolver` delegates fail closed on empty results.
 - **Shielded audit & telemetry callbacks**: Exceptions thrown by `ITokenAuditSink`, `IPermissionAuditObserver`, or drop callbacks are isolated so failing telemetry never converts a valid response or handled `401`/`403` into a `500`.
 
 ## Post-Quantum Cryptography Posture

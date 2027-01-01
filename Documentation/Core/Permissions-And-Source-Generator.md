@@ -54,11 +54,11 @@ sharedCatalog.ConfigureRole("SecurityAuditor", role => role
 
 1. **Authentication**: rejects unauthenticated principals (`Unauthenticated`).
 2. **Tenant isolation**: rejects cross-tenant access when `TargetTenantId` does not match `TenantId` (`TenantMismatch`).
-3. **Implication expansion**: expands `RequiredMask` and/or `GrantedMask` through the compile-time transitive closure.
-4. **Explicit deny precedence**: any required bit present in `ExplicitDenyMask` fails closed (`ExplicitlyDenied`) regardless of role or override grants.
+3. **Deny-before-implication expansion**: removes `ExplicitDenyMask` from unexpanded direct grants (including compile-time `[PermissionRole]` direct grants resolved via `IPermissionCatalog<TMask>.TryGetRoleDirectMask`) before optionally expanding compile-time transitive implications (`ExpandImplications = true`), then re-applies `ExplicitDenyMask` so denying an implying grant suppresses derived permissions and `ExpandImplications = false` is honored uniformly.
+4. **Explicit deny precedence**: any required bit blocked by `ExplicitDenyMask` fails closed (`ExplicitlyDenied`) regardless of role or override grants.
 5. **Scope attenuation**: when an API key or attenuated token specifies a narrower ceiling (`HasScopeAttenuation = true`), required bits outside `ScopeAttenuationMask` fail with `AttenuatedByScope`.
 6. **Grant check**: verifies `EffectiveMask.HasAll(RequiredMask)` (`MissingPermissions` if incomplete).
-7. **Step-up MFA freshness**: when `RequireMfa = true`, enforces a verified MFA timestamp (`MfaRequired`) within `MaxMfaAge` (`MfaExpired`).
+7. **Step-up MFA freshness**: when `RequireMfa = true`, enforces a valid verified MFA timestamp (rejecting missing or `DateTimeOffset.MinValue` timestamps with `MfaRequired`) within `MaxMfaAge` and any active elevation window (`MfaExpired`).
 
 ## Hierarchical Scopes, Nested Teams & Runtime Overrides
 
@@ -66,14 +66,14 @@ sharedCatalog.ConfigureRole("SecurityAuditor", role => role
 - **Hierarchical `PermissionScope`**: `PermissionScope.Chain(PermissionScope.Organization("acme"), PermissionScope.Project("proj-apollo"))` (implements `ISpanParsable<PermissionScope>` and `ISpanFormattable`).
 - **Teams & nested groups (`IPermissionMembershipStore`)**: subjects inherit roles and overrides from parent groups (for example `team:backend` -> `team:engineering`) and project-local groups (`proj-apollo:release-squad`) strictly within matching scopes.
 - **Runtime DB role deviations (`IRolePermissionStore<TMask>`)**: tenant-specific role grants/denies stored in memory or EF Core override compile-time `[PermissionRole]` defaults and revert cleanly when removed.
-- **Time-bounded JIT overrides (`ISubjectPermissionOverrideStore<TMask>`)**: per-user or per-group additive grants and explicit denies with optional `ExpiresAtUtc` and audit `Reason`.
+- **Time-bounded JIT overrides (`ISubjectPermissionOverrideStore<TMask>`)**: per-user or per-group additive grants and explicit denies with optional `ExpiresAtUtc` and audit `Reason`. Group deletions automatically cascade override removal via `IPermissionGroupDeletionHandler` / `RemoveAllGroupOverridesAsync` so reused group identifiers never inherit orphaned overrides.
 
 ## Step-Up MFA Elevation Windows (`IMfaElevationStore`)
 
 When sensitive actions require recent MFA without reissuing stateless JWTs:
 1. Verify TOTP or another second factor.
 2. Call `mfaElevationStore.GrantElevationAsync(subjectId, TimeSpan.FromMinutes(30), tenantId, sessionId, scope, method: "totp")`.
-3. `ScopedPermissionEvaluator<TMask>` automatically checks `IMfaElevationStore` when a request requires MFA and the token lacks a fresh `amr` claim, respecting tenant, session, and `scopeHierarchy` boundaries.
+3. `ScopedPermissionEvaluator<TMask>` automatically normalizes whitespace `SessionId` values and checks `IMfaElevationStore` when a request requires MFA and the token lacks a fresh `amr` claim, respecting tenant, session, and `scopeHierarchy` boundaries.
 
 `InMemoryMfaElevationStore` enforces a bounded capacity (`maxEntries`, default `100_000`) by pruning expired entries first and evicting soonest-expiring windows rather than failing open.
 
@@ -91,4 +91,4 @@ When sensitive actions require recent MFA without reissuing stateless JWTs:
 | `BP0008` | Error | Circular permission implication or role inheritance cycle |
 | `BP0009` | Error | Duplicate `[PermissionRole]` name |
 | `BP0010` | Error | Invalid C# identifier supplied to `MaskTypeName` |
-| `BP0011` | Warning | `[PermissionRole]` directly references a `[Permission(..., Deprecated = true)]` member |
+| `BP0011` | Warning | `[PermissionRole]` directly references an `[Obsolete]` permission member |

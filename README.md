@@ -122,7 +122,7 @@ var createdKey = await apiKeyService.CreateAsync(new ApiKeyCreateRequest
 });
 
 // Post-quantum FIPS 204 ML-DSA-65 (or EdDSA / ES256 / HS256) JWT
-var jwt = jwtService.Issue(new JwtIssueRequest
+var jwtResult = jwtService.Issue(new JwtIssueRequest
 {
    Algorithm = JwtAlgorithm.MLDsa65,
    Subject = "user-42",
@@ -130,10 +130,24 @@ var jwt = jwtService.Issue(new JwtIssueRequest
    Audiences = ["orders-api"],
    TenantId = "acme",
    Roles = ["Operator"]
-}).Success!;
+});
+
+if (!jwtResult.HasValue)
+{
+   throw new InvalidOperationException(jwtResult.Error.Message);
+}
+
+var jwt = jwtResult.Success;
 
 // RFC 9106 Argon2id PHC hash with account-bound associated data
-var passwordHash = passwordHasher.HashPassword(password.AsSpan(), "acme|user-42"u8).Success!;
+var hashResult = passwordHasher.HashPassword(password.AsSpan(), "acme|user-42"u8);
+
+if (!hashResult.HasValue)
+{
+   throw new InvalidOperationException(hashResult.Error.Message);
+}
+
+var passwordHash = hashResult.Success;
 var verification = passwordHasher.VerifyPassword(password.AsSpan(), passwordHash.AsSpan(), "acme|user-42"u8);
 ```
 
@@ -182,7 +196,7 @@ orders.MapDelete("/{id}", (string id) => Results.Ok(new { deleted = id }))
 For every `[PermissionSet]` enum it emits:
 
 - **Typed Mask Struct (`<Enum>Mask`)**: wraps `Flags128`, `Flags256`, or a low/high `Flags256` pair (`PermissionMask512` for bits `0..511`), exposing `Has`, `HasAll`, `HasAny`, bitwise operators (`|`, `&`, `~`, `^`), `ExpandImplications()`, wildcard masks (`Wildcard<Prefix>`), pre-compiled role masks (`Role<Name>` and `Role<Name>Denies`), and compact wire codecs (`m1.`, `m2.`, `m3.`).
-- **Typed Catalog (`<Enum>Catalog`)**: `IPermissionCatalog<TMask>` implementation exposing scope parsing/formatting, transitive implication expansion, and default role grant/deny resolution with zero reflection.
+- **Typed Catalog (`<Enum>Catalog`)**: `IPermissionCatalog<TMask>` implementation exposing scope parsing/formatting, transitive implication expansion, direct unexpanded role grant resolution (`TryGetRoleDirectMask`), and default role grant/deny resolution with zero reflection.
 - **Compile-time diagnostics `BP0001`-`BP0011`**:
   - `BP0001` (Error): invalid `[PermissionSet]` target (inaccessible, generic, or `file`-local type/container).
   - `BP0002` / `BP0003` / `BP0004` (Error): bit index out of mask width capacity, negative bit index, or duplicate bit index.
@@ -195,7 +209,7 @@ For every `[PermissionSet]` enum it emits:
 
 ## Security & Post-Quantum Readiness
 
-- **Fail-closed token verification**: Explicit `AllowedAlgorithms` allow-lists (`alg=none` and symmetric/asymmetric confusion rejected), strict canonical Base64Url decoding, mandatory `exp` checks, clock-skew bounds, CIDR matching, and revocation checks.
+- **Fail-closed token verification**: Explicit `AllowedAlgorithms` allow-lists (`alg=none` and symmetric/asymmetric confusion rejected), bounded keyless asymmetric fallback (`DefaultMaxKeylessFallbackKeys = 16`), strict canonical Base64Url decoding, mandatory `exp` checks with post-revocation re-verification, clock-skew bounds, CIDR matching, and per-token HKDF-derived AEAD keys for encrypted action tokens (`e2`).
 - **Post-quantum cryptography**:
   - Symmetric primitives use 256-bit keys (`AES-256-GCM`, `XChaCha20-BLAKE2b`, `AES-256-CTR + HMAC-SHA384`, `HMAC-SHA256/512`, `Argon2id`) delivering 128-bit quantum security against Grover's algorithm.
   - Asymmetric JWT signing supports **FIPS 204 `ML-DSA-44`, `ML-DSA-65`, and `ML-DSA-87`** (`AsymmetricKeyAlgorithm.MLDsa44/65/87`) with `AKP` JWKS export alongside `EdDSA` (Ed25519), `ES256/384/512`, `RS256/384/512`, and `PS256/384/512`.
